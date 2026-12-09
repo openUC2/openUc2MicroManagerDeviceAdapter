@@ -7,11 +7,18 @@
 //   core.loadDevice("SimPort", "UC2FirmwareSim", "UC2FirmwareSim")
 //   core.setProperty("openUC2-Hub", "Port", "SimPort")
 //
+// Messages follow firmware v2026.0.0-beta.4 (UC2_Feather, measured on a real board): every answer echoes the
+// command's qid, moves are acknowledged with isDone:0, each axis reports isDone:1 at its end and the command
+// ends with {"qid":N,"state":"done"}.
+//
 // Properties for fault injection:
 //   Mute          1 = never answer (board not connected / wrong baud rate)
-//   DropIsDone    1 = never send the final {"isDone":1} of a move (seen on real firmware)
+//   DropIsDone    1 = never send the end of a move (isDone:1 / state:done)
+//   LegacyFirmware 1 = do not echo qids (qid 0) and send no state:done (older firmware)
 //   FirmwareName  identifier_name reported by /state_get
-// Read-only properties for assertions: LastCommand, CommandCount.
+//   Emergency     1 = send an e-stop message and stop all axes, 0 = release it
+//   ExternalMoveX set the X position counter without a command (joystick)
+// Read-only properties for assertions: LastCommand, CommandCount, LaserValues.
 ///////////////////////////////////////////////////////////////////////////////
 
 #include "DeviceBase.h"
@@ -20,6 +27,9 @@
 #include <chrono>
 #include <cstdlib>
 #include <deque>
+#include <map>
+#include <set>
+#include <vector>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -28,6 +38,7 @@ namespace {
 
 const char* g_DeviceName = "UC2FirmwareSim";
 const int NumSteppers = 4;
+const int NumLasers = 4;
 
 using Clock = std::chrono::steady_clock;
 
@@ -53,6 +64,7 @@ struct SimAxis
    Clock::time_point start{};
    bool moving = false;
    bool homing = false;
+   long qid = 0;
 
    long Position(Clock::time_point now) const
    {
@@ -73,8 +85,9 @@ struct SimAxis
 class UC2FirmwareSim : public CSerialBase<UC2FirmwareSim>
 {
 public:
-   UC2FirmwareSim() : initialized_(false), mute_(0), dropIsDone_(0), fwName_("UC2_Feather"), commandCount_(0)
+   UC2FirmwareSim() : initialized_(false), mute_(0), dropIsDone_(0), legacy_(0), emergency_(0), fwName_("UC2_Feather"), commandCount_(0)
    {
+      for (int i = 0; i < NumLasers; ++i) laserVal_[i] = 0;
    }
 
    ~UC2FirmwareSim() { Shutdown(); }
@@ -89,6 +102,14 @@ public:
       AddAllowedValue("DropIsDone", "0");
       AddAllowedValue("DropIsDone", "1");
       CreateProperty("FirmwareName", fwName_.c_str(), MM::String, false, new CPropertyAction(this, &UC2FirmwareSim::OnFirmwareName));
+      CreateProperty("LegacyFirmware", "0", MM::Integer, false, new CPropertyAction(this, &UC2FirmwareSim::OnLegacy));
+      AddAllowedValue("LegacyFirmware", "0");
+      AddAllowedValue("LegacyFirmware", "1");
+      CreateProperty("Emergency", "0", MM::Integer, false, new CPropertyAction(this, &UC2FirmwareSim::OnEmergency));
+      AddAllowedValue("Emergency", "0");
+      AddAllowedValue("Emergency", "1");
+      CreateProperty("ExternalMoveX", "0", MM::Integer, false, new CPropertyAction(this, &UC2FirmwareSim::OnExternalMoveX));
+      CreateProperty("LaserValues", "", MM::String, true, new CPropertyAction(this, &UC2FirmwareSim::OnLaserValues));
       CreateProperty("LastCommand", "", MM::String, true, new CPropertyAction(this, &UC2FirmwareSim::OnLastCommand));
       CreateProperty("CommandCount", "0", MM::Integer, true, new CPropertyAction(this, &UC2FirmwareSim::OnCommandCount));
       initialized_ = true;
@@ -163,6 +184,48 @@ public:
    // Property handlers
    int OnMute(MM::PropertyBase* p, MM::ActionType a) { return IntProp(p, a, mute_); }
    int OnDropIsDone(MM::PropertyBase* p, MM::ActionType a) { return IntProp(p, a, dropIsDone_); }
+   int OnLegacy(MM::PropertyBase* p, MM::ActionType a) { return IntProp(p, a, legacy_); }
+   int OnEmergency(MM::PropertyBase* p, MM::ActionType a)
+   {
+      if (a == MM::BeforeGet) { p->Set(emergency_); return DEVICE_OK; }
+      if (a != MM::AfterSet) return DEVICE_OK;
+      std::lock_guard<std::mutex> lock(mutex_);
+      p->Get(emergency_);
+      if (emergency_)
+      {
+         const auto now = Clock::now();
+         for (SimAxis& ax : axes_) { ax.targetPos = ax.Position(now); ax.moving = false; ax.homing = false; }
+         pending_.clear();
+         Send("{\"emergency\":{\"active\":1,\"reason\":\"estop\",\"msg\":\"sim e-stop\"},\"qid\":0}");
+      }
+      else
+         Send("{\"emergency\":{\"active\":0,\"reason\":\"estop\",\"msg\":\"released\"},\"qid\":0}");
+      return DEVICE_OK;
+   }
+   int OnExternalMoveX(MM::PropertyBase* p, MM::ActionType a)
+   {
+      if (a == MM::BeforeGet) { std::lock_guard<std::mutex> lock(mutex_); p->Set(axes_[1].Position(Clock::now())); }
+      else if (a == MM::AfterSet)
+      {
+         std::lock_guard<std::mutex> lock(mutex_);
+         long v = 0;
+         p->Get(v);
+         axes_[1].targetPos = v;
+         axes_[1].moving = false;
+      }
+      return DEVICE_OK;
+   }
+   int OnLaserValues(MM::PropertyBase* p, MM::ActionType a)
+   {
+      if (a == MM::BeforeGet)
+      {
+         std::lock_guard<std::mutex> lock(mutex_);
+         std::ostringstream s;
+         for (int i = 0; i < NumLasers; ++i) s << (i ? "," : "") << laserVal_[i];
+         p->Set(s.str().c_str());
+      }
+      return DEVICE_OK;
+   }
    int OnFirmwareName(MM::PropertyBase* p, MM::ActionType a)
    {
       if (a == MM::BeforeGet) p->Set(fwName_.c_str());
@@ -184,6 +247,10 @@ private:
    bool initialized_;
    long mute_;
    long dropIsDone_;
+   long legacy_;
+   long emergency_;
+   long laserVal_[NumLasers];
+   std::map<long, std::set<int>> pending_;   // qid -> axes still moving
    std::string fwName_;
    std::string lastCommand_;
    long commandCount_;
@@ -205,6 +272,16 @@ private:
       // the firmware uses Serial.println(), i.e. "\r\n" line endings
       const std::string framed = "++\r\n" + json + "\r\n--\r\n";
       out_.insert(out_.end(), framed.begin(), framed.end());
+   }
+
+   long Q(long qid) const { return legacy_ ? 0 : qid; }
+
+   void SendDone(long qid)
+   {
+      if (legacy_) return;
+      std::ostringstream s;
+      s << "{\"qid\":" << qid << ",\"state\":\"done\"}";
+      Send(s.str());
    }
 
    // Emit end-of-move messages for axes that arrived
@@ -230,25 +307,20 @@ private:
          else if (!dropIsDone_)
          {
             std::ostringstream s;
-            s << "{\"steppers\":[{\"stepperid\":" << id << ",\"position\":" << ax.targetPos << ",\"isDone\":1}],\"qid\":0}";
+            s << "{\"steppers\":[{\"stepperid\":" << id << ",\"position\":" << ax.targetPos << ",\"isDone\":1}],\"qid\":" << Q(ax.qid) << "}";
             Send(s.str());
+            auto it = pending_.find(ax.qid);
+            if (it != pending_.end())
+            {
+               it->second.erase(id);
+               if (it->second.empty())
+               {
+                  SendDone(ax.qid);
+                  pending_.erase(it);
+               }
+            }
          }
       }
-   }
-
-   void StartMove(int id, long target, long speed)
-   {
-      const auto now = Clock::now();
-      SimAxis& ax = axes_[id];
-      ax.startPos = ax.Position(now);
-      ax.targetPos = target;
-      ax.durationMs = speed > 0 ? 1000.0 * std::labs(target - ax.startPos) / speed : 0;
-      ax.start = now;
-      ax.moving = true;
-      ax.homing = false;
-      std::ostringstream s;
-      s << "{\"steppers\":[{\"stepperid\":" << id << ",\"position\":" << ax.startPos << ",\"isDone\":0}],\"qid\":0}";
-      Send(s.str());
    }
 
    void Handle(const std::string& cmd)
@@ -257,11 +329,22 @@ private:
       ++commandCount_;
       Advance();
       const auto now = Clock::now();
+      long qid = 0;
+      FindLong(cmd, "qid", qid);
 
       if (cmd.find("\"/state_get\"") != std::string::npos)
       {
-         Send("{\"state\":{\"identifier_name\":\"" + fwName_ + "\",\"identifier_id\":\"V2.0\","
-              "\"identifier_version\":\"sim-1.0\",\"identifier_author\":\"sim\",\"pindef\":\"UC2_3\"},\"qid\":0}");
+         std::ostringstream s;
+         s << "{\"state\":{\"identifier_name\":\"" << fwName_ << "\",\"identifier_id\":\"V2.0\","
+              "\"identifier_version\":\"sim-1.0\",\"identifier_author\":\"sim\",\"pindef\":\"UC2_3\"},\"qid\":" << Q(qid) << "}";
+         Send(s.str());
+      }
+      else if (cmd.find("\"/modules_get\"") != std::string::npos)
+      {
+         if (legacy_) return;   // older firmware: unknown task
+         std::ostringstream s;
+         s << "{\"modules\":{\"led\":1,\"motor\":1,\"message\":1,\"home\":1,\"analogin\":0,\"laser\":1},\"qid\":" << qid << "}";
+         Send(s.str());
       }
       else if (cmd.find("\"/motor_get\"") != std::string::npos)
       {
@@ -272,36 +355,95 @@ private:
             if (id) s << ",";
             s << "{\"stepperid\":" << id << ",\"position\":" << axes_[id].Position(now) << "}";
          }
-         s << "]},\"qid\":0}";
+         s << "]},\"qid\":" << Q(qid) << "}";
+         Send(s.str());
+      }
+      else if (cmd.find("\"/motor_act\"") != std::string::npos && cmd.find("\"setpos\"") != std::string::npos)
+      {
+         size_t from = 0;
+         long id = -1;
+         while ((from = cmd.find("\"stepperid\"", from)) != std::string::npos)
+         {
+            long val = 0;
+            if (FindLong(cmd, "stepperid", id, from) && FindLong(cmd, "posval", val, from) && id >= 0 && id < NumSteppers)
+            {
+               axes_[id].targetPos = val;
+               axes_[id].moving = false;
+            }
+            from += 10;
+         }
+         std::ostringstream s;
+         s << "{\"qid\":" << Q(qid) << ",\"return\":1}";
          Send(s.str());
       }
       else if (cmd.find("\"/motor_act\"") != std::string::npos)
       {
-         long id = -1;
-         if (!FindLong(cmd, "stepperid", id) || id < 0 || id >= NumSteppers) return;
-         long v = 0;
-         if (FindLong(cmd, "isstop", v) && v == 1)
+         // one or more axes; each element of the steppers list is {...} without nested objects
+         std::vector<std::string> elements;
+         size_t pos = cmd.find('[');
+         while (pos != std::string::npos)
          {
-            SimAxis& ax = axes_[id];
-            ax.targetPos = ax.Position(now);
-            ax.moving = false;
-            ax.homing = false;
-            std::ostringstream s;
-            s << "{\"steppers\":[{\"stepperid\":" << id << ",\"position\":" << ax.targetPos << ",\"isDone\":1}],\"qid\":0}";
-            Send(s.str());
-            return;
+            size_t b = cmd.find('{', pos);
+            if (b == std::string::npos) break;
+            size_t e = cmd.find('}', b);
+            if (e == std::string::npos) break;
+            elements.push_back(cmd.substr(b, e - b + 1));
+            pos = e + 1;
+            if (cmd.find(']', pos) < cmd.find('{', pos)) break;
          }
-         long pos = 0, speed = 1000, isabs = 0;
-         FindLong(cmd, "position", pos);
-         FindLong(cmd, "speed", speed);
-         FindLong(cmd, "isabs", isabs);
-         const long current = axes_[id].Position(now);
-         StartMove(id, isabs ? pos : current + pos, std::labs(speed));
+
+         std::ostringstream ack;
+         ack << "{\"steppers\":[";
+         bool first = true;
+         for (const std::string& el : elements)
+         {
+            long id = -1;
+            if (!FindLong(el, "stepperid", id) || id < 0 || id >= NumSteppers) continue;
+            ack << (first ? "" : ",") << "{\"stepperid\":" << id << ",\"isDone\":0}";
+            first = false;
+         }
+         ack << "],\"qid\":" << Q(qid) << "}";
+         Send(ack.str());
+
+         for (const std::string& el : elements)
+         {
+            long id = -1;
+            if (!FindLong(el, "stepperid", id) || id < 0 || id >= NumSteppers) continue;
+            SimAxis& ax = axes_[id];
+            long v = 0;
+            long target = 0;
+            long speed = 1000;
+            if (FindLong(el, "isstop", v) && v == 1)
+            {
+               target = ax.Position(now);
+               speed = 0;
+            }
+            else
+            {
+               long p = 0, isabs = 0;
+               FindLong(el, "position", p);
+               FindLong(el, "speed", speed);
+               FindLong(el, "isabs", isabs);
+               target = isabs ? p : ax.Position(now) + p;
+            }
+            if (emergency_) target = ax.Position(now);
+            ax.startPos = ax.Position(now);
+            ax.targetPos = target;
+            ax.durationMs = speed > 0 ? 1000.0 * std::labs(target - ax.startPos) / std::labs(speed) : 0;
+            ax.start = now;
+            ax.moving = true;
+            ax.homing = false;
+            ax.qid = qid;
+            pending_[qid].insert(static_cast<int>(id));
+         }
       }
       else if (cmd.find("\"/home_act\"") != std::string::npos)
       {
          long id = -1;
          if (!FindLong(cmd, "stepperid", id) || id < 0 || id >= NumSteppers) return;
+         // the command itself is "done" at once; the end of homing comes later as a "home" message
+         SendDone(qid);
+         if (emergency_) return;
          SimAxis& ax = axes_[id];
          ax.startPos = ax.Position(now);
          ax.targetPos = ax.startPos;   // stays put while "searching" the endstop, then jumps to 0
@@ -309,14 +451,40 @@ private:
          ax.start = now;
          ax.moving = true;
          ax.homing = true;
+         ax.qid = -1;
+      }
+      else if (cmd.find("\"/laser_get\"") != std::string::npos)
+      {
+         const int pins[NumLasers] = { -1, 12, 4, 2 };
+         std::ostringstream s;
+         s << "{\"laser\":{\"LASER1pin\":12,\"LASER2pin\":4,\"LASER3pin\":2,\"lasers\":[";
+         for (int i = 0; i < NumLasers; ++i)
+            s << (i ? "," : "") << "{\"LASERid\":" << i << ",\"LASERpin\":" << pins[i] << ",\"LASERval\":" << laserVal_[i]
+              << ",\"LASERmax\":1024,\"LASERRes\":10}";
+         s << "]},\"qid\":" << Q(qid) << "}";
+         Send(s.str());
       }
       else if (cmd.find("\"/laser_act\"") != std::string::npos)
       {
          long id = 0, val = 0;
          FindLong(cmd, "LASERid", id);
          FindLong(cmd, "LASERval", val);
+         if (id >= 0 && id < NumLasers) laserVal_[id] = val;
+         SendDone(qid);
+         Send("{\"return\":1}");
          std::ostringstream s;
-         s << "{\"laser\":{\"LASERid\":" << id << ",\"LASERval\":" << val << ",\"isDone\":1},\"qid\":0}";
+         s << "{\"laser\":{\"LASERid\":" << id << ",\"LASERval\":" << val << ",\"isDone\":1},\"qid\":" << Q(qid) << "}";
+         Send(s.str());
+      }
+      else if (cmd.find("\"/ledarr_act\"") != std::string::npos)
+      {
+         SendDone(qid);
+         Send("{\"return\":0}");
+      }
+      else
+      {
+         std::ostringstream s;
+         s << "{\"return\":0,\"error\":\"unknown task\",\"qid\":" << Q(qid) << "}";
          Send(s.str());
       }
    }

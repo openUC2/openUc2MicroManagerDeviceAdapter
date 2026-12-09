@@ -8,13 +8,12 @@
 ZStage::ZStage() :
    initialized_(false),
    hub_(nullptr),
-   speedZ_(UC2Defaults::ZAxSpeed),
-   homeDirZ_(UC2Defaults::ZAxHomingDirection >= 0 ? 1 : -1),
-   homeSpeedZ_(UC2Defaults::ZAxHomingSpeed),
-   homePolarityZ_(UC2Defaults::ZAxHomingEndStopPolarity > 0 ? 1 : -1),
-   homeTimeOutZ_(UC2Defaults::ZAxHomingTimeOut)
+   z_(UC2Defaults::ZAxID),
+   softLimits_(false),
+   originUm_(0.0)
 {
    SetErrorText(ERR_UC2_NO_HUB, "openUC2 hub not found: load openUC2-Hub and make it the parent of this device");
+   UC2Props::CreateAxisPreInitProperties(this, z_, "Z");
 }
 
 ZStage::~ZStage()
@@ -31,43 +30,28 @@ int ZStage::Initialize()
    if (!hub_)
       return ERR_UC2_NO_HUB;
 
-   CreateProperty("SpeedZ", std::to_string(speedZ_).c_str(), MM::Integer, false, new CPropertyAction(this, &ZStage::OnSpeedZ));
-   SetPropertyLimits("SpeedZ", UC2Defaults::ZAxMinSpeed, UC2Defaults::ZAxMaxSpeed);
+   UC2Props::CreateAxisProperties(this, z_, "Z");
+   UC2Props::CreateOnOffProperty(this, "SoftLimits", softLimits_);
 
-   CreateProperty("HomeSpeedZ", std::to_string(homeSpeedZ_).c_str(), MM::Integer, false, new CPropertyAction(this, &ZStage::OnHomeSpeedZ));
-   SetPropertyLimits("HomeSpeedZ", UC2Defaults::ZAxMinSpeed, UC2Defaults::ZAxMaxSpeed);
-
-   CreateProperty("HomeTimeoutZ", std::to_string(homeTimeOutZ_).c_str(), MM::Integer, false, new CPropertyAction(this, &ZStage::OnHomeTimeoutZ));
-   SetPropertyLimits("HomeTimeoutZ", UC2Defaults::MinHomingTimeOut, UC2Defaults::MaxHomingTimeOut);
-
-   CreateProperty("HomePolarityZ", homePolarityZ_ > 0 ? "POS" : "NEG", MM::String, false, new CPropertyAction(this, &ZStage::OnHomePolarityZ));
-   AddAllowedValue("HomePolarityZ", "POS");
-   AddAllowedValue("HomePolarityZ", "NEG");
-
-   CreateProperty("HomeDirectionZ", homeDirZ_ >= 0 ? "POS" : "NEG", MM::String, false, new CPropertyAction(this, &ZStage::OnHomeDirectionZ));
-   AddAllowedValue("HomeDirectionZ", "POS");
-   AddAllowedValue("HomeDirectionZ", "NEG");
-
-   std::string cmd;
-   hub_->GetUC2Tools().cmdGetPos(cmd);
-   returnState got = UNKNOWN;
-   int ret = hub_->SendJsonCommandAndWait(cmd, { MOTOR }, UC2Defaults::CommandAnswerTimeoutMs, &got);
+   int ret = hub_->QueryPositions();
    if (ret != DEVICE_OK)
    {
-      std::string msg = "openUC2 Z stage: no answer to the position request (" + UC2Tools::returnStateToString(got) + ")";
-      SetErrorText(ERR_UC2JSON_ERR, msg.c_str());
-      return ret == ERR_UC2_NO_ANSWER ? ERR_UC2JSON_ERR : ret;
+      SetErrorText(ERR_UC2JSON_ERR, "openUC2 Z stage: no answer to the position request");
+      return ret == ERR_UC2_NO_ANSWER ? ERR_UC2JSON_ERR : Forward(ret);
    }
 
    std::ostringstream oss;
-   oss << "UC2 Z Stage: initial position z = " << hub_->GetPositionSteps(UC2Defaults::ZAxID) << " steps";
+   oss << "UC2 Z Stage: stepper " << z_.stepperId << ", initial position z = " << hub_->GetPositionSteps(z_.stepperId) << " steps";
    LogMessage(oss.str(), true);
+   hub_->AddPositionListener(this);
    initialized_ = true;
    return DEVICE_OK;
 }
 
 int ZStage::Shutdown()
 {
+   if (hub_)
+      hub_->RemovePositionListener(this);
    initialized_ = false;
    return DEVICE_OK;
 }
@@ -77,100 +61,54 @@ void ZStage::GetName(char* name) const
    CDeviceUtils::CopyLimitedString(name, g_ZStageName);
 }
 
+int ZStage::Forward(int ret)
+{
+   char text[MM::MaxStrLength] = { 0 };
+   if (ret != DEVICE_OK && hub_ && hub_->GetErrorText(ret, text))
+      SetErrorText(ret, text);
+   return ret;
+}
+
 bool ZStage::Busy()
 {
    if (!initialized_) return false;
-   return hub_->UpdateMotion({ UC2Defaults::ZAxID });
+   return hub_->UpdateMotion({ z_.stepperId });
 }
 
-int ZStage::SetPositionSteps(long steps)
+int ZStage::MoveTo(long steps)
 {
    if (!initialized_) return DEVICE_NOT_CONNECTED;
    std::ostringstream msg;
    msg << "Moving to steps z = " << steps;
    LogMessage(msg.str(), true);
 
-   if (hub_->GetPositionSteps(UC2Defaults::ZAxID) == steps)
-      return DEVICE_OK;
-
-   std::string cmd;
-   int ret = hub_->GetUC2Tools().cmdMoveMotorAbs(UC2Defaults::ZAxID, steps, speedZ_, cmd);
-   if (ret != DEVICE_OK)
+   if (softLimits_ && (steps < z_.MinSteps() || steps > z_.MaxSteps()))
    {
-      SetErrorText(ret, cmd.c_str());
-      return ret;
+      std::ostringstream oss;
+      oss << "Z target " << steps * z_.stepUm << " um is outside the soft limits [" << z_.minUm << ", " << z_.maxUm << "] um";
+      SetErrorText(ERR_GOAL_POSITION_OUT_OF_BOUNDS, oss.str().c_str());
+      return ERR_GOAL_POSITION_OUT_OF_BOUNDS;
    }
-   ret = hub_->SendMoveCommand(cmd, UC2Defaults::ZAxID, steps, speedZ_);
-   if (ret != DEVICE_OK) return ret;
-   return DEVICE_OK;
+   if (hub_->GetPositionSteps(z_.stepperId) == steps)
+      return DEVICE_OK;
+   return Forward(hub_->Move({ z_.Abs(steps) }));
+}
+
+int ZStage::SetPositionSteps(long steps)
+{
+   return MoveTo(steps);
 }
 
 int ZStage::GetPositionSteps(long& steps)
 {
    if (!initialized_) return DEVICE_NOT_CONNECTED;
-   steps = hub_->GetPositionSteps(UC2Defaults::ZAxID);
-   return DEVICE_OK;
-}
-
-// Additional helper; not declared in base so no 'override'
-int ZStage::SetRelativePositionSteps(long steps)
-{
-   if (!initialized_) return DEVICE_NOT_CONNECTED;
-   if (steps == 0) return DEVICE_OK;
-   std::ostringstream msg;
-   msg << "Moving relative by steps z = " << steps;
-   LogMessage(msg.str(), true);
-
-   const long start = hub_->GetPositionSteps(UC2Defaults::ZAxID);
-   std::string cmd;
-   int ret = hub_->GetUC2Tools().cmdMoveMotorRel(UC2Defaults::ZAxID, steps, speedZ_, cmd);
-   if (ret != DEVICE_OK)
-   {
-      SetErrorText(ret, cmd.c_str());
-      return ret;
-   }
-   ret = hub_->SendMoveCommand(cmd, UC2Defaults::ZAxID, start + steps, speedZ_);
-   if (ret != DEVICE_OK) return ret;
-   return DEVICE_OK;
-}
-
-int ZStage::Home()
-{
-   if (!initialized_) return DEVICE_NOT_CONNECTED;
-   std::string cmd;
-   int ret = hub_->GetUC2Tools().cmdHome(UC2Defaults::ZAxID, homeTimeOutZ_, homeSpeedZ_, homeDirZ_, homePolarityZ_, cmd);
-   if (ret != DEVICE_OK)
-   {
-      SetErrorText(ret, cmd.c_str());
-      return ret;
-   }
-   ret = hub_->SendHomingCommand(cmd, UC2Defaults::ZAxID, homeTimeOutZ_);
-   if (ret != DEVICE_OK) return ret;
-   return DEVICE_OK;
-}
-
-int ZStage::Stop()
-{
-   if (!initialized_) return DEVICE_NOT_CONNECTED;
-   std::string cmd;
-   hub_->GetUC2Tools().cmdStopMotor(UC2Defaults::ZAxID, cmd);
-   int ret = hub_->SendJsonCommand(cmd);
-   hub_->StopMotion(UC2Defaults::ZAxID);
-   hub_->RequestPositions();
-   return ret;
-}
-
-int ZStage::GetLimits(double& min, double& max)
-{
-   min = UC2Defaults::ZAxMinPos * UC2Defaults::ZStepSizeUM;
-   max = UC2Defaults::ZAxMaxPos * UC2Defaults::ZStepSizeUM;
+   steps = hub_->GetPositionSteps(z_.stepperId);
    return DEVICE_OK;
 }
 
 int ZStage::SetPositionUm(double z)
 {
-   long steps = std::lround(z / UC2Defaults::ZStepSizeUM);
-   return SetPositionSteps(steps);
+   return MoveTo(std::lround((z + originUm_) / z_.stepUm));
 }
 
 int ZStage::GetPositionUm(double& z)
@@ -179,14 +117,52 @@ int ZStage::GetPositionUm(double& z)
    int ret = GetPositionSteps(steps);
    if (ret != DEVICE_OK)
       return ret;
-   z = steps * UC2Defaults::ZStepSizeUM;
+   z = steps * z_.stepUm - originUm_;
    return DEVICE_OK;
 }
 
+int ZStage::SetRelativePositionUm(double dz)
+{
+   if (!initialized_) return DEVICE_NOT_CONNECTED;
+   const long d = std::lround(dz / z_.stepUm);
+   if (d == 0) return DEVICE_OK;
+   return MoveTo(hub_->GetPositionSteps(z_.stepperId) + d);
+}
+
+int ZStage::SetAdapterOriginUm(double z)
+{
+   if (!initialized_) return DEVICE_NOT_CONNECTED;
+   originUm_ = hub_->GetPositionSteps(z_.stepperId) * z_.stepUm - z;
+   return DEVICE_OK;
+}
+
+int ZStage::Home()
+{
+   if (!initialized_) return DEVICE_NOT_CONNECTED;
+   return Forward(hub_->Home(z_.stepperId, z_.homeTimeout, z_.homeSpeed, z_.homeDirection, z_.homePolarity));
+}
+
+int ZStage::Stop()
+{
+   if (!initialized_) return DEVICE_NOT_CONNECTED;
+   return Forward(hub_->Stop({ z_.stepperId }));
+}
+
+int ZStage::GetLimits(double& min, double& max)
+{
+   min = z_.minUm - originUm_;
+   max = z_.maxUm - originUm_;
+   return DEVICE_OK;
+}
+
+/// Sets the firmware's position counter to 0
 int ZStage::SetOrigin()
 {
-   // TODO (WP4): set the firmware position to 0 via /motor_act "setpos"
-   return DEVICE_OK;
+   if (!initialized_) return DEVICE_NOT_CONNECTED;
+   int ret = Forward(hub_->SetPositions({ { z_.stepperId, 0L } }));
+   if (ret == DEVICE_OK)
+      originUm_ = 0.0;
+   return ret;
 }
 
 int ZStage::IsStageSequenceable(bool& isSequenceable) const
@@ -200,9 +176,8 @@ bool ZStage::IsContinuousFocusDrive() const
    return false;
 }
 
-
-int ZStage::OnSpeedZ(MM::PropertyBase* pProp, MM::ActionType eAct) { return UC2Props::HandleInt(pProp, eAct, speedZ_); }
-int ZStage::OnHomeSpeedZ(MM::PropertyBase* pProp, MM::ActionType eAct) { return UC2Props::HandleInt(pProp, eAct, homeSpeedZ_); }
-int ZStage::OnHomeTimeoutZ(MM::PropertyBase* pProp, MM::ActionType eAct) { return UC2Props::HandleInt(pProp, eAct, homeTimeOutZ_); }
-int ZStage::OnHomePolarityZ(MM::PropertyBase* pProp, MM::ActionType eAct) { return UC2Props::HandleSign(pProp, eAct, homePolarityZ_); }
-int ZStage::OnHomeDirectionZ(MM::PropertyBase* pProp, MM::ActionType eAct) { return UC2Props::HandleSign(pProp, eAct, homeDirZ_); }
+void ZStage::OnUC2PositionsChanged()
+{
+   if (!initialized_ || !hub_) return;
+   OnStagePositionChanged(hub_->GetPositionSteps(z_.stepperId) * z_.stepUm - originUm_);
+}

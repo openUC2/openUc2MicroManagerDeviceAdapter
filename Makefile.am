@@ -6,6 +6,7 @@ libmmgr_dal_openUC2_la_SOURCES = \
    XYStage.cpp XYStage.h \
    ZStage.cpp ZStage.h \
    Laser.cpp Laser.h \
+   LEDMatrix.cpp LEDMatrix.h \
    UC2Tools.cpp UC2Tools.h \
    UC2SerialResponseParser.cpp UC2SerialResponseParser.h \
    UC2Defaults.h UC2PropertyHelpers.h \

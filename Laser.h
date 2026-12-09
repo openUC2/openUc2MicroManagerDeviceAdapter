@@ -15,10 +15,13 @@
 
 class UC2Hub;
 
+/// <summary>
+/// One laser channel of the board (firmware LASERid), as a shutter: open = output at the set power, closed = 0.
+/// </summary>
 class UC2Laser : public CShutterBase<UC2Laser>
 {
 public:
-   UC2Laser(int id);
+   UC2Laser(int index);   // index 1..4 (device openUC2-LaserN)
    ~UC2Laser();
 
    // MMDevice API
@@ -32,17 +35,20 @@ public:
    int GetOpen(bool& open);
    int Fire(double /*deltaT*/) { return DEVICE_UNSUPPORTED_COMMAND; }
 
-   // set power via properties
-   
    int OnPower(MM::PropertyBase* pProp, MM::ActionType eAct);
+   int OnPowerPercent(MM::PropertyBase* pProp, MM::ActionType eAct);
 
 private:
    bool     initialized_;
    UC2Hub*  hub_;
    bool     open_;
-   int		power_;
-   int		id_;
+   int      power_;    // firmware value 0..max_
+   int      max_;
+   int      index_;
+   int      laserId_;
 
+   int Apply();
+   int Forward(int ret);
 };
 
 #endif

@@ -26,7 +26,10 @@ void UC2SerialResponseParser::addInput(const std::string& input) {
 
         size_t messageStart = start + 2;
         std::string message = buffer_.substr(messageStart, end - messageStart);
-        readyMessages_.push(message);
+        const size_t first = message.find_first_not_of(" \n");
+        const size_t last = message.find_last_not_of(" \n");
+        if (first != std::string::npos)
+            readyMessages_.push(message.substr(first, last - first + 1));
         buffer_ = buffer_.substr(end + 2);
     }
 }

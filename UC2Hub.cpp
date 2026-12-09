@@ -5,6 +5,8 @@
 #include "UC2SerialResponseParser.h"
 #include "UC2Tools.h"
 #include "UC2Defaults.h"
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <sstream>
@@ -16,11 +18,19 @@ namespace {
    }
 }
 
-UC2Hub::UC2Hub() : initialized_(false), port_("Undefined")
+UC2Hub::UC2Hub() :
+   initialized_(false),
+   port_("Undefined"),
+   nextQid_(1),
+   positionRefreshMs_(UC2Defaults::PositionRefreshMs),
+   stopReader_(false)
 {
    SetErrorText(ERR_NO_PORT_SET, "openUC2 hub: no serial port selected");
    SetErrorText(ERR_UC2_NO_ANSWER, "No answer from the openUC2 board");
    SetErrorText(ERR_INCORRECT_FIRMWARE, "Unsupported openUC2 firmware");
+   SetErrorText(ERR_UC2_EMERGENCY, "Emergency stop active on the openUC2 board");
+   SetErrorText(ERR_UC2_COMMAND_FAILED, "The openUC2 firmware rejected a command");
+   SetErrorText(ERR_UC2_INVALID_STEPPER, "Invalid stepper id");
 
    // Pre-initialization property: the serial port
    CPropertyAction* pAct = new CPropertyAction(this, &UC2Hub::OnPort);
@@ -47,20 +57,85 @@ bool UC2Hub::SupportsDeviceDetection(void)
    return true;
 }
 
+/// <summary>
+/// Hardware wizard: sets the port to the board's settings and asks the board for its identification.
+/// </summary>
 MM::DeviceDetectionStatus UC2Hub::DetectDevice(void)
 {
-   if (port_ == "Undefined" || port_.length() == 0)
+   if (initialized_)
+      return MM::CanCommunicate;
+
+   std::string lower = port_;
+   std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+   if (lower.empty() || lower == "undefined" || lower == "unknown")
       return MM::Misconfigured;
 
-   // TODO (WP8): actually query the board here
-   return MM::CanCommunicate;
+   MM::DeviceDetectionStatus result = MM::CanNotCommunicate;
+   try
+   {
+      char answerTO[MM::MaxStrLength] = { 0 };
+      GetCoreCallback()->GetDeviceProperty(port_.c_str(), "AnswerTimeout", answerTO);
+      GetCoreCallback()->SetDeviceProperty(port_.c_str(), MM::g_Keyword_BaudRate, "115200");
+      GetCoreCallback()->SetDeviceProperty(port_.c_str(), MM::g_Keyword_Handshaking, "Off");
+      GetCoreCallback()->SetDeviceProperty(port_.c_str(), MM::g_Keyword_StopBits, "1");
+      // DTR Disable holds / resets ESP32 boards (see Readme)
+      GetCoreCallback()->SetDeviceProperty(port_.c_str(), "DTR", "Enable");
+      MM::Device* pS = GetCoreCallback()->GetDevice(this, port_.c_str());
+      if (!pS)
+         return MM::CanNotCommunicate;
+      pS->Initialize();
+
+      PurgeComPort(port_.c_str());
+      serParser_.clear();
+      returnState got = UNKNOWN;
+      for (int attempt = 0; attempt < 3; ++attempt)
+      {
+         int ret = SendJsonCommandAndWait(UC2Tools::cmdFirmWareInfo(), { FIRMWARE_VALID, FIRMWARE_INVALID },
+                                          UC2Defaults::FirmwareAttemptTimeoutMs, &got);
+         if (ret == DEVICE_OK)
+            break;
+         if (ret != ERR_UC2_NO_ANSWER)
+            break;
+      }
+      if (got == FIRMWARE_VALID)
+         result = MM::CanCommunicate;
+      else if (got == FIRMWARE_INVALID)
+         LogMessage("Board on " + port_ + " answers, but its firmware is '" + uctool_.GetFirmwareName() + "'");
+
+      if (answerTO[0])
+         GetCoreCallback()->SetDeviceProperty(port_.c_str(), "AnswerTimeout", answerTO);
+   }
+   catch (...)
+   {
+      LogMessage("Exception in DetectDevice");
+   }
+   return result;
 }
 
 int UC2Hub::DetectInstalledDevices()
 {
    ClearInstalledDevices();
 
-   const char* names[] = { g_XYStageName, g_ZStageName, g_LaserName1, g_LaserName2, g_LaserName3, g_LaserName4 };
+   std::vector<const char*> names;
+   if (HasModule("motor") != 0)
+   {
+      names.push_back(g_XYStageName);
+      names.push_back(g_ZStageName);
+   }
+
+   const char* laserNames[] = { g_LaserName1, g_LaserName2, g_LaserName3, g_LaserName4 };
+   const int laserIds[] = { UC2Defaults::laserId_1, UC2Defaults::laserId_2, UC2Defaults::laserId_3, UC2Defaults::laserId_4 };
+   for (int i = 0; i < 4; ++i)
+   {
+      LaserInfo li = GetLaserInfo(laserIds[i]);
+      // lasers the firmware reports without an output pin are not wired on this board
+      if (!li.known || li.pin >= 0)
+         names.push_back(laserNames[i]);
+   }
+
+   if (HasModule("led") == 1)
+      names.push_back(g_LEDMatrixName);
+
    for (const char* name : names)
    {
       MM::Device* pDev = CreateDevice(name);
@@ -80,6 +155,9 @@ int UC2Hub::Initialize()
    if (port_ == "Undefined" || port_.empty())
       return ERR_NO_PORT_SET;
 
+   if (GetPortDtr() == "Disable")
+      LogMessage("Warning: port " + port_ + " has DTR=Disable, which resets / holds ESP32 boards; set it to Enable");
+
    int ret = PurgeComPort(port_.c_str());
    if (ret != DEVICE_OK)
    {
@@ -92,8 +170,17 @@ int UC2Hub::Initialize()
    if (ret != DEVICE_OK)
       return ret;
 
+   QueryOptionalInfo();
+
    CreateProperty("FirmwareName", uctool_.GetFirmwareName().c_str(), MM::String, true);
    CreateProperty("FirmwareVersion", uctool_.GetFirmwareVersion().c_str(), MM::String, true);
+   CreateProperty("EmergencyStop", "Off", MM::String, true, new CPropertyAction(this, &UC2Hub::OnEmergency));
+   CreateProperty("PositionRefreshMs", std::to_string(positionRefreshMs_).c_str(), MM::Integer, false,
+                  new CPropertyAction(this, &UC2Hub::OnPositionRefresh));
+   SetPropertyLimits("PositionRefreshMs", 0, 10000);
+
+   stopReader_ = false;
+   reader_ = std::thread(&UC2Hub::ReaderLoop, this);
 
    initialized_ = true;
    return DEVICE_OK;
@@ -101,6 +188,9 @@ int UC2Hub::Initialize()
 
 int UC2Hub::Shutdown()
 {
+   stopReader_ = true;
+   if (reader_.joinable())
+      reader_.join();
    initialized_ = false;
    return DEVICE_OK;
 }
@@ -127,21 +217,59 @@ int UC2Hub::OnPort(MM::PropertyBase* pProp, MM::ActionType eAct)
    return DEVICE_OK;
 }
 
+int UC2Hub::OnPositionRefresh(MM::PropertyBase* pProp, MM::ActionType eAct)
+{
+   if (eAct == MM::BeforeGet)
+   {
+      pProp->Set(static_cast<long>(positionRefreshMs_));
+   }
+   else if (eAct == MM::AfterSet)
+   {
+      long v = 0;
+      pProp->Get(v);
+      positionRefreshMs_ = static_cast<int>(v);
+   }
+   return DEVICE_OK;
+}
+
+int UC2Hub::OnEmergency(MM::PropertyBase* pProp, MM::ActionType eAct)
+{
+   if (eAct == MM::BeforeGet)
+   {
+      std::lock_guard<std::recursive_mutex> guard(ioMutex_);
+      PollSerial();
+      pProp->Set(uctool_.IsEmergencyActive() ? "Active" : "Off");
+   }
+   return DEVICE_OK;
+}
+
 
 /// <summary>
-/// Asks the board for its identification (repeated a few times, since an ESP32 may reboot when the port is opened).
+/// Returns the port's DTR setting ("Enable" / "Disable"), or "" if the port has no such property.
+/// </summary>
+std::string UC2Hub::GetPortDtr()
+{
+   MM::Device* portDev = GetCoreCallback() ? GetCoreCallback()->GetDevice(this, port_.c_str()) : nullptr;
+   if (!portDev || !portDev->HasProperty("DTR"))
+      return "";
+   char value[MM::MaxStrLength] = { 0 };
+   if (portDev->GetProperty("DTR", value) != DEVICE_OK)
+      return "";
+   return value;
+}
+
+/// <summary>
+/// Asks the board for its identification (repeated a few times in case the board is still booting).
 /// Never blocks longer than FirmwareQueryAttempts * FirmwareAttemptTimeoutMs.
 /// </summary>
 int UC2Hub::CheckFirmware()
 {
-   std::string cmd;
-   uctool_.cmdFirmWareInfo(cmd);
-
    returnState got = UNKNOWN;
    int ret = ERR_UC2_NO_ANSWER;
    for (int attempt = 0; attempt < UC2Defaults::FirmwareQueryAttempts; ++attempt)
    {
-      ret = SendJsonCommandAndWait(cmd, { FIRMWARE_VALID, FIRMWARE_INVALID }, UC2Defaults::FirmwareAttemptTimeoutMs, &got);
+      ret = SendJsonCommandAndWait(UC2Tools::cmdFirmWareInfo(), { FIRMWARE_VALID, FIRMWARE_INVALID },
+                                   UC2Defaults::FirmwareAttemptTimeoutMs, &got);
       if (ret != ERR_UC2_NO_ANSWER)
          break;
       LogMessage("No answer to /state_get yet, retrying", true);
@@ -153,6 +281,9 @@ int UC2Hub::CheckFirmware()
       oss << "No answer from the openUC2 board on " << port_ << " within "
           << UC2Defaults::FirmwareQueryAttempts * UC2Defaults::FirmwareAttemptTimeoutMs / 1000.0 << " s. "
           << "Check the port, set its BaudRate to 115200, and make sure no other program (ImSwitch, a serial monitor) is using it.";
+      if (GetPortDtr() == "Disable")
+         oss << " The port's DTR property is 'Disable': set it to 'Enable'. With DTR disabled, opening the port resets "
+                "ESP32 boards, and many boards drop their USB connection while rebooting.";
       SetErrorText(ERR_UC2_NO_ANSWER, oss.str().c_str());
       return ERR_UC2_NO_ANSWER;
    }
@@ -172,20 +303,42 @@ int UC2Hub::CheckFirmware()
    return DEVICE_OK;
 }
 
+/// <summary>
+/// Module list, laser configuration and positions. Older firmware may not answer all of these.
+/// </summary>
+int UC2Hub::QueryOptionalInfo()
+{
+   if (SendJsonCommandAndWait(UC2Tools::cmdModules(), { MODULES }, UC2Defaults::FirmwareAttemptTimeoutMs) != DEVICE_OK)
+      LogMessage("Firmware did not report its modules (/modules_get)");
+   if (SendJsonCommandAndWait(UC2Tools::cmdLaserInfo(), { LASER }, UC2Defaults::FirmwareAttemptTimeoutMs) != DEVICE_OK)
+      LogMessage("Firmware did not report its lasers (/laser_get)");
+   QueryPositions();
+   return DEVICE_OK;
+}
+
+int UC2Hub::NewQid()
+{
+   int q = nextQid_++;
+   if (nextQid_ > 1000000) nextQid_ = 1;
+   return q;
+}
 
 /// <summary>
 /// No response expected
 /// </summary>
-int UC2Hub::SendJsonCommand(const std::string& jsonCmd)
+int UC2Hub::SendJsonCommand(const std::string& jsonCmd, int* qid)
 {
    std::lock_guard<std::recursive_mutex> guard(ioMutex_);
 
+   const int q = NewQid();
+   if (qid) *qid = q;
+   const std::string cmd = UC2Tools::TagQid(jsonCmd, q);
    // don't purge com ports, since it will delete read and write buffer. Could loose data
-   LogMessage("UC2 >> " + jsonCmd, true);
-   int ret = SendSerialCommand(port_.c_str(), jsonCmd.c_str(), "\n");
+   LogMessage("UC2 >> " + cmd, true);
+   int ret = SendSerialCommand(port_.c_str(), cmd.c_str(), "\n");
    if (ret != DEVICE_OK)
    {
-      LogMessage("Error sending to COM port: " + jsonCmd);
+      LogMessage("Error sending to COM port: " + cmd);
       return ret;
    }
    return DEVICE_OK;
@@ -196,7 +349,8 @@ int UC2Hub::SendJsonCommandAndWait(const std::string& jsonCmd, std::initializer_
 {
    std::lock_guard<std::recursive_mutex> guard(ioMutex_);
 
-   int ret = SendJsonCommand(jsonCmd);
+   int qid = 0;
+   int ret = SendJsonCommand(jsonCmd, &qid);
    if (ret != DEVICE_OK)
       return ret;
 
@@ -206,8 +360,18 @@ int UC2Hub::SendJsonCommandAndWait(const std::string& jsonCmd, std::initializer_
       ret = ReadAvailable();
       if (ret != DEVICE_OK)
          return ret;
-      if (ProcessMessages(expected, received))
-         return DEVICE_OK;
+      bool failed = false;
+      if (ProcessMessages(qid, expected, received, &failed))
+      {
+         if (!failed)
+            return DEVICE_OK;
+         std::string err = uctool_.GetLastError();
+         if (err.empty()) err = uctool_.GetLastDoneState();
+         std::string msg = "openUC2 firmware rejected " + jsonCmd + ": " + err;
+         LogMessage(msg);
+         SetErrorText(ERR_UC2_COMMAND_FAILED, msg.c_str());
+         return ERR_UC2_COMMAND_FAILED;
+      }
       if (MsSince(start, std::chrono::steady_clock::now()) >= timeoutMs)
       {
          LogMessage("Timeout waiting for an answer to " + jsonCmd, true);
@@ -238,7 +402,7 @@ int UC2Hub::ReadAvailable()
    return DEVICE_OK;
 }
 
-bool UC2Hub::ProcessMessages(std::initializer_list<returnState> expected, returnState* received)
+bool UC2Hub::ProcessMessages(int qid, std::initializer_list<returnState> expected, returnState* received, bool* failed)
 {
    bool matched = false;
    while (true)
@@ -246,14 +410,48 @@ bool UC2Hub::ProcessMessages(std::initializer_list<returnState> expected, return
       std::string msg = serParser_.getFirstReady();
       if (msg.empty())
          break;
+      const bool wasEmergency = uctool_.IsEmergencyActive();
       returnState st = uctool_.parseJSon(msg);
+      const int msgQid = uctool_.GetLastQid();
       LogMessage("UC2 << " + msg + "  [" + UC2Tools::returnStateToString(st) + "]", true);
-      for (returnState e : expected)
+
+      if (st == EMERGENCY && wasEmergency != uctool_.IsEmergencyActive())
       {
-         if (st == e)
+         LogMessage(std::string("openUC2 emergency stop ") + (uctool_.IsEmergencyActive() ? "ACTIVE: " : "released: ") + msg);
+      }
+
+      if (qid <= 0 || matched)
+         continue;
+
+      // answer to our command: same qid; firmware that does not echo qids sends none (or 0)
+      const bool ours = (msgQid == qid);
+      const bool legacy = (msgQid == UC2Tools::NoQid || msgQid == 0);
+      if (ours)
+      {
+         if (st == RETURN && uctool_.GetLastReturn() == 0 && !uctool_.GetLastError().empty())
          {
             matched = true;
+            if (failed) *failed = true;
             if (received) *received = st;
+            continue;
+         }
+         if (st == DONE && uctool_.GetLastDoneState() != "done")
+         {
+            matched = true;
+            if (failed) *failed = true;
+            if (received) *received = st;
+            continue;
+         }
+      }
+      if (ours || legacy)
+      {
+         for (returnState e : expected)
+         {
+            if (st == e)
+            {
+               matched = true;
+               if (received) *received = st;
+            }
          }
       }
    }
@@ -264,18 +462,36 @@ int UC2Hub::PollSerial()
 {
    std::lock_guard<std::recursive_mutex> guard(ioMutex_);
    int ret = ReadAvailable();
-   ProcessMessages({}, nullptr);
+   ProcessMessages(0, {}, nullptr, nullptr);
    return ret;
 }
 
 int UC2Hub::RequestPositions()
 {
-   std::string cmd;
-   uctool_.cmdGetPos(cmd);
-   return SendJsonCommand(cmd);
+   return SendJsonCommand(UC2Tools::cmdGetPos());
 }
 
-void UC2Hub::StartMotion(int stepperId, bool hasTarget, long target, int speed)
+int UC2Hub::QueryPositions()
+{
+   return SendJsonCommandAndWait(UC2Tools::cmdGetPos(), { MOTOR }, UC2Defaults::CommandAnswerTimeoutMs);
+}
+
+int UC2Hub::CheckEmergency()
+{
+   if (!uctool_.IsEmergencyActive())
+      return DEVICE_OK;
+   SetErrorText(ERR_UC2_EMERGENCY, "Emergency stop active on the openUC2 board: release it before moving");
+   return ERR_UC2_EMERGENCY;
+}
+
+bool UC2Hub::IsEmergencyActive()
+{
+   std::lock_guard<std::recursive_mutex> guard(ioMutex_);
+   PollSerial();
+   return uctool_.IsEmergencyActive();
+}
+
+void UC2Hub::StartMotion(int stepperId, int qid, bool hasTarget, long target, int speed)
 {
    std::lock_guard<std::recursive_mutex> guard(ioMutex_);
    if (!UC2Tools::IsValidStepper(stepperId)) return;
@@ -283,55 +499,111 @@ void UC2Hub::StartMotion(int stepperId, bool hasTarget, long target, int speed)
    const auto now = std::chrono::steady_clock::now();
    const long distance = hasTarget ? std::labs(target - s.position) : 0;
    s.isMoving = true;
+   s.moveQid = qid;
    s.hasTarget = hasTarget;
    s.target = target;
    s.expectedMs = (speed > 0) ? 1000.0 * static_cast<double>(distance) / speed : 0.0;
    s.hardTimeoutMs = s.expectedMs + UC2Defaults::MotionHardTimeoutMs;
    s.moveStart = now;
    s.lastPoll = now;
+   s.updatesAtStart = s.positionUpdates;
    s.lastPolledPos = s.position;
    s.lastPolledUpdates = s.positionUpdates;
    s.stableCount = 0;
 }
 
-void UC2Hub::StartHoming(int stepperId, int homingTimeoutMs)
+int UC2Hub::Move(const std::vector<MoveSpec>& moves)
+{
+   if (moves.empty())
+      return DEVICE_OK;
+   std::lock_guard<std::recursive_mutex> guard(ioMutex_);
+   PollSerial();
+   int ret = CheckEmergency();
+   if (ret != DEVICE_OK)
+      return ret;
+   for (const MoveSpec& m : moves)
+   {
+      if (!UC2Tools::IsValidStepper(m.stepperId))
+         return ERR_UC2_INVALID_STEPPER;
+   }
+
+   int qid = 0;
+   ret = SendJsonCommand(UC2Tools::cmdMove(moves), &qid);
+   if (ret != DEVICE_OK)
+      return ret;
+   for (const MoveSpec& m : moves)
+      StartMotion(m.stepperId, qid, true, m.target, m.speed);
+   return DEVICE_OK;
+}
+
+int UC2Hub::Home(int stepperId, int timeoutMs, int speed, int direction, int polarity)
 {
    std::lock_guard<std::recursive_mutex> guard(ioMutex_);
-   if (!UC2Tools::IsValidStepper(stepperId)) return;
-   StartMotion(stepperId, false, 0, 0);
+   PollSerial();
+   int ret = CheckEmergency();
+   if (ret != DEVICE_OK)
+      return ret;
+   if (!UC2Tools::IsValidStepper(stepperId))
+      return ERR_UC2_INVALID_STEPPER;
+
+   ret = SendJsonCommand(UC2Tools::cmdHome(stepperId, timeoutMs, speed, direction, polarity));
+   if (ret != DEVICE_OK)
+      return ret;
+   // Homing ends with the firmware's "home" message / isDone:1 for the axis, not with the command's
+   // "state":"done" (which may come as soon as the command is accepted), so no qid is bound.
+   StartMotion(stepperId, -1, false, 0, 0);
    Stepper& s = uctool_.GetStepperMutable(stepperId);
    s.expectedMs = UC2Defaults::HomingMinDurationMs;
-   s.hardTimeoutMs = static_cast<double>(homingTimeoutMs) + UC2Defaults::MotionHardTimeoutMs;
+   s.hardTimeoutMs = static_cast<double>(timeoutMs) + UC2Defaults::MotionHardTimeoutMs;
+   return DEVICE_OK;
 }
 
-int UC2Hub::SendMoveCommand(const std::string& jsonCmd, int stepperId, long target, int speed)
+int UC2Hub::Stop(const std::vector<int>& stepperIds)
 {
    std::lock_guard<std::recursive_mutex> guard(ioMutex_);
-   int ret = SendJsonCommand(jsonCmd);
-   if (ret == DEVICE_OK)
-      StartMotion(stepperId, true, target, speed);
-   return ret;
+   int result = DEVICE_OK;
+   for (int id : stepperIds)
+   {
+      if (!UC2Tools::IsValidStepper(id)) continue;
+      int ret = SendJsonCommand(UC2Tools::cmdStopMotor(id));
+      if (ret != DEVICE_OK && result == DEVICE_OK) result = ret;
+      Stepper& s = uctool_.GetStepperMutable(id);
+      s.isMoving = false;
+      s.hasTarget = false;
+   }
+   RequestPositions();
+   return result;
 }
 
-int UC2Hub::SendHomingCommand(const std::string& jsonCmd, int stepperId, int homingTimeoutMs)
+int UC2Hub::SetPositions(const std::vector<std::pair<int, long>>& positions)
 {
    std::lock_guard<std::recursive_mutex> guard(ioMutex_);
-   int ret = SendJsonCommand(jsonCmd);
-   if (ret == DEVICE_OK)
-      StartHoming(stepperId, homingTimeoutMs);
-   return ret;
+   for (const auto& p : positions)
+   {
+      if (!UC2Tools::IsValidStepper(p.first))
+         return ERR_UC2_INVALID_STEPPER;
+      if (uctool_.GetStepper(p.first).isMoving)
+      {
+         SetErrorText(ERR_UC2_COMMAND_FAILED, "Cannot set the position of a moving axis");
+         return ERR_UC2_COMMAND_FAILED;
+      }
+   }
+
+   const std::string cmd = UC2Tools::cmdSetPosition(positions);
+   returnState got = UNKNOWN;
+   int ret = SendJsonCommandAndWait(cmd, { RETURN, DONE }, UC2Defaults::CommandAnswerTimeoutMs, &got);
+   if (ret != DEVICE_OK)
+      return ret;
+   if (got == RETURN && uctool_.GetLastReturn() == 0)
+   {
+      SetErrorText(ERR_UC2_COMMAND_FAILED, ("openUC2 firmware did not accept " + cmd).c_str());
+      return ERR_UC2_COMMAND_FAILED;
+   }
+   // read back what the firmware now reports
+   return QueryPositions();
 }
 
-void UC2Hub::StopMotion(int stepperId)
-{
-   std::lock_guard<std::recursive_mutex> guard(ioMutex_);
-   if (!UC2Tools::IsValidStepper(stepperId)) return;
-   Stepper& s = uctool_.GetStepperMutable(stepperId);
-   s.isMoving = false;
-   s.hasTarget = false;
-}
-
-bool UC2Hub::UpdateMotion(std::initializer_list<int> stepperIds)
+bool UC2Hub::UpdateMotion(const std::vector<int>& stepperIds)
 {
    std::lock_guard<std::recursive_mutex> guard(ioMutex_);
    PollSerial();
@@ -352,6 +624,14 @@ bool UC2Hub::UpdateMotion(std::initializer_list<int> stepperIds)
          oss << "Axis " << id << ": no end-of-move from the firmware after " << elapsed
              << " ms, treating the move as finished (position " << s.position << ")";
          LogMessage(oss.str());
+         s.isMoving = false;
+         continue;
+      }
+
+      // The firmware reports live positions, so a position report at the target (received after the move
+      // started) ends the move. The firmware's own isDone:1 comes up to ~0.5 s late for short moves.
+      if (s.hasTarget && s.positionUpdates != s.updatesAtStart && s.position == s.target)
+      {
          s.isMoving = false;
          continue;
       }
@@ -394,7 +674,104 @@ bool UC2Hub::UpdateMotion(std::initializer_list<int> stepperIds)
 
 long UC2Hub::GetPositionSteps(int stepperId)
 {
+   if (!UC2Tools::IsValidStepper(stepperId)) return 0;
    std::lock_guard<std::recursive_mutex> guard(ioMutex_);
    PollSerial();
    return uctool_.GetPos(stepperId);
+}
+
+LaserInfo UC2Hub::GetLaserInfo(int laserId)
+{
+   std::lock_guard<std::recursive_mutex> guard(ioMutex_);
+   if (!UC2Tools::IsValidLaser(laserId))
+      return LaserInfo();
+   return uctool_.GetLaser(laserId);
+}
+
+int UC2Hub::SetLaser(int laserId, int value)
+{
+   std::lock_guard<std::recursive_mutex> guard(ioMutex_);
+   if (!UC2Tools::IsValidLaser(laserId))
+      return DEVICE_INVALID_PROPERTY_VALUE;
+   PollSerial();
+   if (value > 0)
+   {
+      int ret = CheckEmergency();
+      if (ret != DEVICE_OK)
+         return ret;
+   }
+   const LaserInfo li = uctool_.GetLaser(laserId);
+   int ret = SendJsonCommandAndWait(UC2Tools::cmdSetLaser(laserId, value, li.max), { DONE, LASER, RETURN },
+                                    UC2Defaults::CommandAnswerTimeoutMs);
+   if (ret == DEVICE_OK)
+      uctool_.GetLaserMutable(laserId).val = std::min(std::max(value, 0), li.max);
+   return ret;
+}
+
+int UC2Hub::HasModule(const std::string& name)
+{
+   std::lock_guard<std::recursive_mutex> guard(ioMutex_);
+   return uctool_.HasModule(name);
+}
+
+void UC2Hub::AddPositionListener(UC2PositionListener* listener)
+{
+   std::lock_guard<std::mutex> guard(listenerMutex_);
+   if (std::find(listeners_.begin(), listeners_.end(), listener) == listeners_.end())
+      listeners_.push_back(listener);
+}
+
+void UC2Hub::RemovePositionListener(UC2PositionListener* listener)
+{
+   std::lock_guard<std::mutex> guard(listenerMutex_);
+   listeners_.erase(std::remove(listeners_.begin(), listeners_.end(), listener), listeners_.end());
+}
+
+/// <summary>
+/// Background thread: processes messages the board sends on its own (end of moves, homing, e-stop, joystick
+/// moves), refreshes the positions while idle and tells the stages when positions change.
+/// </summary>
+void UC2Hub::ReaderLoop()
+{
+   auto lastRefresh = std::chrono::steady_clock::now();
+   while (!stopReader_)
+   {
+      CDeviceUtils::SleepMs(UC2Defaults::ReaderIntervalMs);
+      {
+         std::unique_lock<std::recursive_mutex> lock(ioMutex_, std::try_to_lock);
+         if (!lock.owns_lock())
+            continue;
+         ReadAvailable();
+         ProcessMessages(0, {}, nullptr, nullptr);
+
+         const auto now = std::chrono::steady_clock::now();
+         if (positionRefreshMs_ > 0 && MsSince(lastRefresh, now) >= positionRefreshMs_)
+         {
+            lastRefresh = now;
+            bool anyMoving = false;
+            for (int i = 0; i < UC2Tools::NumSteppers; ++i)
+               anyMoving = anyMoving || uctool_.GetStepper(i).isMoving;
+            if (!anyMoving)
+               RequestPositions();
+         }
+      }
+      NotifyPositionListeners();
+   }
+}
+
+void UC2Hub::NotifyPositionListeners()
+{
+   std::vector<long> positions;
+   {
+      std::lock_guard<std::recursive_mutex> guard(ioMutex_);
+      for (int i = 0; i < UC2Tools::NumSteppers; ++i)
+         positions.push_back(uctool_.GetPos(i));
+   }
+   if (positions == notifiedPositions_)
+      return;
+   notifiedPositions_ = positions;
+
+   std::lock_guard<std::mutex> guard(listenerMutex_);
+   for (UC2PositionListener* l : listeners_)
+      l->OnUC2PositionsChanged();
 }

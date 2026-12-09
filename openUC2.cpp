@@ -3,6 +3,7 @@
 #include "XYStage.h"
 #include "ZStage.h"
 #include "Laser.h"
+#include "LEDMatrix.h"
 #include "ModuleInterface.h"
 #include <cstring>
 #include "UC2Defaults.h"
@@ -19,6 +20,7 @@ MODULE_API void InitializeModuleData()
    RegisterDevice(g_LaserName2, MM::ShutterDevice, UC2Defaults::laserName2);
    RegisterDevice(g_LaserName3, MM::ShutterDevice, UC2Defaults::laserName3);
    RegisterDevice(g_LaserName4, MM::ShutterDevice, UC2Defaults::laserName4);
+   RegisterDevice(g_LEDMatrixName, MM::ShutterDevice, "openUC2 LED matrix");
 }
 
 MODULE_API MM::Device* CreateDevice(const char* deviceName)
@@ -34,13 +36,15 @@ MODULE_API MM::Device* CreateDevice(const char* deviceName)
    else if (strcmp(deviceName, g_ZStageName) == 0)
       return new ZStage();
    else if (strcmp(deviceName, g_LaserName1) == 0)
-      return new UC2Laser(UC2Defaults::laserId_1);
+      return new UC2Laser(1);
    else if (strcmp(deviceName, g_LaserName2) == 0)
-       return new UC2Laser(UC2Defaults::laserId_2);
+       return new UC2Laser(2);
    else if (strcmp(deviceName, g_LaserName3) == 0)
-       return new UC2Laser(UC2Defaults::laserId_3);
+       return new UC2Laser(3);
    else if (strcmp(deviceName, g_LaserName4) == 0)
-       return new UC2Laser(UC2Defaults::laserId_4);
+       return new UC2Laser(4);
+   else if (strcmp(deviceName, g_LEDMatrixName) == 0)
+       return new UC2LEDMatrix();
 
    return 0;
 }

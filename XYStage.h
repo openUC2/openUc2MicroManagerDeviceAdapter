@@ -5,6 +5,8 @@
 #include "openUC2.h"
 #include <string>
 #include "UC2Defaults.h"
+#include "UC2Hub.h"
+#include "UC2PropertyHelpers.h"
 
 
 //////////////////////////////////////////////////
@@ -13,9 +15,7 @@
 ///                                            ///
 //////////////////////////////////////////////////
 
-class UC2Hub;
-
-class XYStage : public CXYStageBase<XYStage>
+class XYStage : public CXYStageBase<XYStage>, public UC2PositionListener
 {
 public:
    XYStage();
@@ -27,51 +27,33 @@ public:
    void GetName(char* name) const override;
    bool Busy() override;
 
-   // Required XYStage API overrides
-   double GetStepSizeXUm() override { return UC2Defaults::XStepSizeUM; }
-   double GetStepSizeYUm() override { return UC2Defaults::YStepSizeUM; }
+   // XYStage API
+   double GetStepSizeXUm() override { return x_.stepUm; }
+   double GetStepSizeYUm() override { return y_.stepUm; }
    int SetPositionSteps(long x, long y) override;
    int GetPositionSteps(long& x, long& y) override;
    int SetRelativePositionSteps(long x, long y) override;
    int Home() override;
    int Stop() override;
    int GetStepLimits(long& xMin, long& xMax, long& yMin, long& yMax) override;
-   int IsXYStageSequenceable(bool& isSequenceable) const override;
-
-
-   // Additional methods required by MM::XYStage:
    int GetLimitsUm(double& xMin, double& xMax, double& yMin, double& yMax) override;
    int SetOrigin() override;
+   int SetXOrigin() override;
+   int SetYOrigin() override;
+   int IsXYStageSequenceable(bool& isSequenceable) const override;
 
-   int OnSpeedX(MM::PropertyBase* pProp, MM::ActionType eAct);
-   
-   int OnSpeedY(MM::PropertyBase* pProp, MM::ActionType eAct);
-   
-   int OnHomeSpeedX(MM::PropertyBase* pProp, MM::ActionType eAct);
-   int OnHomePolarityX(MM::PropertyBase* pProp, MM::ActionType eAct);
-   int OnHomeDirectionX(MM::PropertyBase* pProp, MM::ActionType eAct);
-   int OnHomeTimeoutX(MM::PropertyBase* pProp, MM::ActionType eAct);
-   int OnHomeSpeedY(MM::PropertyBase* pProp, MM::ActionType eAct);
-   int OnHomePolarityY(MM::PropertyBase* pProp, MM::ActionType eAct);
-   int OnHomeDirectionY(MM::PropertyBase* pProp, MM::ActionType eAct);
-   int OnHomeTimeoutY(MM::PropertyBase* pProp, MM::ActionType eAct);
-
+   // UC2PositionListener
+   void OnUC2PositionsChanged() override;
 
 private:
    bool     initialized_;
    UC2Hub*  hub_;
-   int speedX_;
-   int speedY_;
-   int homeDirX_;
-   int homeDirY_;
-   int homeSpeedX_;
-   int homeSpeedY_;
-   int homePolarityX_;
-   int homePolarityY_;
-   int homeTimeOutX_;
-   int homeTimeOutY_;
+   UC2AxisSettings x_;
+   UC2AxisSettings y_;
+   bool softLimits_;
 
-   
+   int CheckLimits(long x, long y);
+   int Forward(int ret);
 };
 
 #endif

@@ -5,10 +5,14 @@ Micro-Manager device adapter for openUC2 microscopes driven by the UC2 ESP32 fir
 
 | Device | Type | What it does |
 |---|---|---|
-| `openUC2-Hub` | Hub | Owns the serial port, checks the firmware, shows `FirmwareName` / `FirmwareVersion` |
-| `openUC2-XYStage` | XY stage | Steppers X (id 1) and Y (id 2) |
+| `openUC2-Hub` | Hub | Owns the serial port, checks the firmware, shows `FirmwareName` / `FirmwareVersion` / `EmergencyStop` |
+| `openUC2-XYStage` | XY stage | Steppers X (id 1) and Y (id 2), moved together in one command |
 | `openUC2-ZStage` | Stage (focus) | Stepper Z (id 3) |
-| `openUC2-Laser1` … `Laser4` | Shutter | Laser ids 0–3; open/close switches the laser, `UC2LaserPower` (0–1024) sets the power |
+| `openUC2-Laser1` … `Laser4` | Shutter | Firmware laser ids 0–3; open/close switches the laser, `UC2LaserPower` / `PowerPercent` set the power |
+| `openUC2-LEDMatrix` | Shutter | LED matrix: open shows `Pattern` (Fill, Left, Right, Top, Bottom, Rings, Circles) in `Red`/`Green`/`Blue` |
+
+Tested on firmware `UC2_Feather v2026.0.0-beta.4` (`esp32_UC2_canopen_standalone_v4`) with Micro-Manager 2.0.3
+nightly 20260430 (device interface 75).
 
 The camera is not part of this adapter; add your camera's own Micro-Manager adapter
 (e.g. Daheng) in the hardware configuration wizard.
@@ -20,32 +24,64 @@ firmware `UC2_Feather V2.0`, Daheng Mercury 2 / MV-CE060-10UC).
 
 1. Start Micro-Manager with the "None" configuration.
 2. Devices → Hardware Configuration Wizard → Create new configuration.
-3. Add `openUC2` → `openUC2-Hub`, select the board's COM port and set its `BaudRate` to `115200`.
-4. Select all devices offered by the hub, add your camera, finish the wizard and save the configuration.
+3. Add `openUC2` → `openUC2-Hub` and select the board's COM port. **Scan** (device detection) sets the port to
+   115200 baud with DTR on and checks the firmware; without scanning, set `BaudRate` to `115200` and `DTR` to
+   `Enable` yourself.
+4. Select the devices the hub offers (it only offers lasers that have an output pin in the firmware and the LED
+   matrix if the firmware has one), add your camera, finish the wizard and save the configuration.
 
-If the board does not answer (wrong port, wrong baud rate, port in use by ImSwitch or a serial monitor),
+**DTR must be `Enable`.** ESP32 boards use DTR/RTS for their auto-reset circuit. With `DTR` set to `Disable`
+(the SerialManager default) opening the port holds or pulls the board through a reset, and many boards also drop
+off USB while rebooting, so the board never answers. The hub's error message points this out.
+
+If the board does not answer (wrong port, wrong baud rate, DTR, port in use by ImSwitch or a serial monitor),
 loading the hub fails after about 5 s with an error saying so.
 
 Example configurations: `UC2_NoCam_Port5.cfg`, `UC2_Daheng_Port5.cfg` (adjust the COM port).
 
 ### Lasers
 - Pick a laser as the shutter device; open/close switches it on/off (switch "Auto" shutter off if you want manual control).
-- Set the power in the Device Property Browser: `openUC2-LaserN` → `UC2LaserPower`.
+- Set the power in the Device Property Browser: `openUC2-LaserN` → `UC2LaserPower` (0 … `MaxValue`, read from the
+  firmware, usually 1024) or `PowerPercent`.
+- `FirmwarePin` shows the output pin the firmware uses (-1: none). Each command waits for the board's confirmation.
+- The pre-init property `LaserId` maps a device to another firmware laser id. By default `Laser1` is laser id 0,
+  which many boards do not wire; `Laser2`–`Laser4` are ids 1–3 (the firmware's `LASER1`–`LASER3`).
+- At start-up the devices take over the laser state the board reports; nothing is switched.
+
+### LED matrix
+- Open/close switches the pattern on/off; changing `Pattern`, `Radius`, `Red`, `Green` or `Blue` while it is on
+  is applied at once.
 
 ### Stages
-- Use the normal Micro-Manager stage controls.
-- Speeds (`SpeedX`, `SpeedY`, `SpeedZ`, in steps/s) apply to absolute and relative moves.
+- Use the normal Micro-Manager stage controls. X and Y moves go to the board in one `/motor_act` command.
+- Pre-init properties: `StepperIdX`/`Y`/`Z` (firmware stepper 0–9; 0 = A axis), `StepSizeUmX`/`Y`/`Z`
+  (default 0.3125 µm/step).
+- `SpeedX`/`Y`/`Z` (steps/s) and `AccelerationX`/`Y`/`Z` (steps/s², 0 = no ramp) apply to all moves.
+- Soft limits: `SoftLimits` `On`/`Off` (default `Off`) with `SoftLimitMinUm*`/`SoftLimitMaxUm*`, in the firmware's
+  coordinates (steps × step size). Moves outside are refused. Without homing, the firmware's position counter
+  starts wherever the board was switched on, so enable them only after homing or setting the origin.
+- `SetOrigin` (Micro-Manager's "Zero") sets the firmware's position counters to 0; `SetAdapterOrigin` only shifts
+  the coordinates in the adapter.
 - Homing: `HomeDirection*` (`POS`/`NEG`), `HomePolarity*` (`POS` → endstop polarity 1, `NEG` → 0),
-  `HomeSpeed*` and `HomeTimeout*` (firmware homing timeout in ms, default 20000).
-- A move is finished when the firmware reports `isDone:1`. Some firmware versions do not always send it;
-  the adapter then polls the position and treats the move as finished once the axis is at its target or
-  has stopped moving, so Micro-Manager does not wait forever.
+  `HomeSpeed*` and `HomeTimeout*` (firmware homing timeout in ms, default 20000). The firmware homes one axis per
+  command; XY homing sends X then Y.
+- End of moves: the board reports positions while moving, `isDone:1` per axis and `"state":"done"` per command,
+  but for short moves only ~0.5 s late. The adapter polls the position shortly after the expected end of a move
+  and finishes the move as soon as the axis is at its target (or has stopped, or after a hard timeout).
+- The hub asks for the positions every `PositionRefreshMs` (default 500, 0 = off) while no axis moves, so
+  joystick moves are seen, and reports changes through Micro-Manager's stage position callbacks.
+- If the board reports an emergency stop (`EmergencyStop` = `Active`), moves and switching lasers on are refused
+  until it is released.
+
+### Protocol notes
+Every command carries a `qid`; the firmware echoes it, which is how answers are matched to commands. Older
+firmware without qid echo still works (answers without a qid are accepted). A `{"return":0,"error":...}` answer
+makes the command fail with the firmware's text.
 
 ## Compile-time settings
 
-Axis ids, step sizes (0.3125 µm/step), travel limits, default speeds and homing settings, laser ids and the
-expected firmware name (`UC2_Feather`) are set in `UC2Defaults.h`. There are no endstops in the limit
-handling yet; the min/max positions there are soft limits.
+Default axis ids, step size, speeds, soft limits, homing settings, laser ids, timeouts and the expected firmware
+name (`UC2_Feather`) are in `UC2Defaults.h`.
 
 ## Building
 
@@ -68,10 +104,12 @@ runs the simulator tests and uploads the DLL as an artifact.
 
 ## Testing without hardware
 
-`tests/UC2FirmwareSim` is a Micro-Manager serial port device that emulates the firmware (state, moves,
-homing, lasers) and can inject faults (`Mute`, `DropIsDone`, `FirmwareName`). `tests/test_adapter_sim.py`
-loads it together with the adapter in [pymmcore](https://pypi.org/project/pymmcore/) and checks
-initialisation, moves, homing, limits and lasers:
+`tests/UC2FirmwareSim` is a Micro-Manager serial port device that emulates the firmware as measured on a real
+board (qid echo, move acknowledgements and done messages, setpos, homing, lasers, LED matrix, module list) and can
+inject faults (`Mute`, `DropIsDone`, `LegacyFirmware`, `FirmwareName`, `Emergency`, `ExternalMoveX`).
+`tests/test_adapter_sim.py` loads it together with the adapter in [pymmcore](https://pypi.org/project/pymmcore/)
+and checks initialisation, detection, moves, origin, soft limits, homing, e-stop, position refresh, lasers and the
+LED matrix:
 
 ```powershell
 msbuild tests\UC2FirmwareSim\UC2FirmwareSim.vcxproj /p:Configuration=Release /p:Platform=x64 /p:MMCoreAndDevicesDir=C:\path\to\mmCoreAndDevices /p:SolutionDir=C:\path\to\output\
@@ -83,9 +121,11 @@ $env:UC2_ADAPTER_DIR = "C:\path\to\output\build\Release\x64"; python tests\test_
 
 pymmcore's device interface version must match the one the DLLs were built against.
 
+`tests/test_adapter_hardware.py` is a smoke test for a real board (small moves that return to the start, no
+homing, lasers and LEDs only switched off). It needs `mmgr_dal_SerialManager.dll` from a Micro-Manager
+installation of the same interface version (`MM_DIR`) and the port (`UC2_PORT`).
+
 ## Known limitations
-- `SetOrigin` does nothing yet; limits and step sizes are compile-time constants.
-- Positions are only updated from messages the firmware sends after adapter moves, so joystick moves are not seen.
 - Homing longer than Micro-Manager's `Core-TimeoutMs` (default 5 s) makes `waitForDevice` report a timeout; raise that core property if needed.
-- Laser state is not read back from the board; the number of lasers is fixed at 4.
-- No hardware triggering or stage sequencing.
+- No hardware triggering or stage sequencing; no laser despeckle, single-LED or motor enable control.
+- Hard-limit (endstop) status is not shown; there is no check of a minimum firmware version.

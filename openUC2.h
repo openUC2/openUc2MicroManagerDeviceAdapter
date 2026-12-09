@@ -19,6 +19,7 @@ static const char* g_LaserName1    = "openUC2-Laser1";
 static const char* g_LaserName2 = "openUC2-Laser2";
 static const char* g_LaserName3 = "openUC2-Laser3";
 static const char* g_LaserName4 = "openUC2-Laser4";
+static const char* g_LEDMatrixName = "openUC2-LEDMatrix";
 
 // Example error code
 enum {

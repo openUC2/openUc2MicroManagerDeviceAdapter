@@ -4,7 +4,8 @@
 #include "DeviceBase.h"
 #include "openUC2.h"
 #include <string>
-
+#include "UC2Hub.h"
+#include "UC2PropertyHelpers.h"
 
 
 //////////////////////////////////////////////////
@@ -13,9 +14,7 @@
 ///                                            ///
 //////////////////////////////////////////////////
 
-class UC2Hub;
-
-class ZStage : public CStageBase<ZStage>
+class ZStage : public CStageBase<ZStage>, public UC2PositionListener
 {
 public:
    ZStage();
@@ -27,39 +26,32 @@ public:
    void GetName(char* name) const override;
    bool Busy() override;
 
-   // Required pure virtual methods from CStageBase
+   // Stage API
    int SetPositionSteps(long steps) override;
    int GetPositionSteps(long& steps) override;
-   // Note: SetRelativePositionSteps is not declared in the base class;
-   // we implement it as an additional helper (without override).
-   virtual int SetRelativePositionSteps(long steps);
+   int SetPositionUm(double z) override;
+   int GetPositionUm(double& z) override;
+   int SetRelativePositionUm(double dz) override;
+   int SetAdapterOriginUm(double z) override;
    int Home() override;
    int Stop() override;
    int GetLimits(double& min, double& max) override;
-
-   // Methods required by MM::Stage interface:
-   int SetPositionUm(double z) override;
-   int GetPositionUm(double& z) override;
    int SetOrigin() override;
    int IsStageSequenceable(bool& isSequenceable) const override;
    bool IsContinuousFocusDrive() const override;
-   int OnSpeedZ(MM::PropertyBase* pProp, MM::ActionType eAct);
 
-   int OnHomeSpeedZ(MM::PropertyBase* pProp, MM::ActionType eAct);
-   int OnHomePolarityZ(MM::PropertyBase* pProp, MM::ActionType eAct);
-   int OnHomeDirectionZ(MM::PropertyBase* pProp, MM::ActionType eAct);
-   int OnHomeTimeoutZ(MM::PropertyBase* pProp, MM::ActionType eAct);
-
+   // UC2PositionListener
+   void OnUC2PositionsChanged() override;
 
 private:
    bool    initialized_;
    UC2Hub* hub_;
-   int speedZ_;
-   int homeDirZ_;
-   int homeSpeedZ_;
-   int homePolarityZ_;
-   int homeTimeOutZ_;
-   
+   UC2AxisSettings z_;
+   bool softLimits_;
+   double originUm_;   // adapter (software) origin: reported position = steps * stepUm - originUm_
+
+   int MoveTo(long steps);
+   int Forward(int ret);
 };
 
 #endif

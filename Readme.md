@@ -13,6 +13,9 @@ Micro-Manager device adapter for openUC2 microscopes driven by the UC2 ESP32 fir
 | `openUC2-ObjectiveSlider` | State device | Objective slider / turret / filter slider on one stepper (default A axis), positions in steps |
 | `openUC2-LEDMatrix` | Shutter | LED matrix: open shows `Pattern` (Fill, Left, Right, Top, Bottom, Rings, Circles) in `Red`/`Green`/`Blue` |
 
+`openUC2-LED-Laser`, the single shutter of the first adapter version, still loads (as `openUC2-Laser2`, laser
+id 1), so old configuration files keep working.
+
 Tested on firmware `UC2_Feather v2026.0.0-beta.4` (`esp32_UC2_canopen_standalone_v4`) with Micro-Manager 2.0.3
 nightly 20260430 (device interface 75).
 
@@ -129,12 +132,43 @@ Visual Studio 2022 (v143 toolset), from anywhere:
 msbuild openUC2.vcxproj /p:Configuration=Release /p:Platform=x64 /p:MMCoreAndDevicesDir=C:\path\to\mmCoreAndDevices /p:SolutionDir=C:\path\to\output\
 ```
 
-If this folder sits at `mmCoreAndDevices\DeviceAdapters\openUC2`, `MMCoreAndDevicesDir` can be omitted.
+If this folder sits at `mmCoreAndDevices\DeviceAdapters\OpenUC2`, `MMCoreAndDevicesDir` can be omitted.
 The result is `build\Release\x64\mmgr_dal_openUC2.dll` under `SolutionDir`; copy it into the Micro-Manager
 installation folder. `Makefile.am` is provided for the Linux/macOS autotools build inside mmCoreAndDevices.
 
 GitHub Actions (`.github/workflows/build.yml`) builds the adapter against mmCoreAndDevices `main`,
 runs the simulator tests and uploads the DLL as an artifact.
+
+## Bringing a new version into Micro-Manager
+
+Micro-Manager ships the adapter from
+[micro-manager/mmCoreAndDevices](https://github.com/micro-manager/mmCoreAndDevices), folder
+`DeviceAdapters/OpenUC2`. This repository is where it is developed and tested; changes reach Micro-Manager
+through a pull request from the fork [openUC2/mmCoreAndDevices](https://github.com/openUC2/mmCoreAndDevices).
+
+`tools/sync_to_mmcoreanddevices.py` copies the adapter into a checkout and checks that the build files are
+complete (every source listed in `Makefile.am`, `openUC2.vcxproj` and its filters, `#include` names match
+the file names exactly, project GUID unchanged, adapter registered in the autotools and Visual Studio builds).
+Tests, example configurations and CI files stay here.
+
+```powershell
+git clone https://github.com/openUC2/mmCoreAndDevices; cd mmCoreAndDevices
+```
+
+```powershell
+git remote add upstream https://github.com/micro-manager/mmCoreAndDevices; git fetch upstream; git switch -c openuc2-update upstream/main
+```
+
+```powershell
+python ..\openUc2MicroManagerDeviceAdapter\tools\sync_to_mmcoreanddevices.py . --stage
+```
+
+Then build `DeviceAdapters\OpenUC2\openUC2.vcxproj` in the checkout, commit, push the branch to
+`openUC2/mmCoreAndDevices` and open the pull request against `micro-manager/mmCoreAndDevices` `main`.
+`--check` only compares the two copies (exit code 1 if they differ). Upstream builds Micro-Manager nightly; the
+adapter is in the next nightly after the pull request is merged.
+
+The CI of this repository also runs the script and compiles all sources with gcc, as upstream's Linux build does.
 
 ## Testing without hardware
 

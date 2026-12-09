@@ -4,6 +4,7 @@
 #include "ZStage.h"
 #include "Laser.h"
 #include "LEDMatrix.h"
+#include "ObjectiveSlider.h"
 #include "ModuleInterface.h"
 #include <cstring>
 #include "UC2Defaults.h"
@@ -21,6 +22,8 @@ MODULE_API void InitializeModuleData()
    RegisterDevice(g_LaserName3, MM::ShutterDevice, UC2Defaults::laserName3);
    RegisterDevice(g_LaserName4, MM::ShutterDevice, UC2Defaults::laserName4);
    RegisterDevice(g_LEDMatrixName, MM::ShutterDevice, "openUC2 LED matrix");
+   RegisterDevice(g_AxisStageName, MM::StageDevice, "openUC2 single axis (A axis by default; extra axes, rotators)");
+   RegisterDevice(g_ObjectiveSliderName, MM::StateDevice, "openUC2 objective slider on one stepper");
 }
 
 MODULE_API MM::Device* CreateDevice(const char* deviceName)
@@ -45,6 +48,10 @@ MODULE_API MM::Device* CreateDevice(const char* deviceName)
        return new UC2Laser(4);
    else if (strcmp(deviceName, g_LEDMatrixName) == 0)
        return new UC2LEDMatrix();
+   else if (strcmp(deviceName, g_AxisStageName) == 0)
+       return new ZStage(g_AxisStageName, 0, "");
+   else if (strcmp(deviceName, g_ObjectiveSliderName) == 0)
+       return new UC2ObjectiveSlider();
 
    return 0;
 }

@@ -5,15 +5,17 @@
 #include "UC2Defaults.h"
 #include "UC2PropertyHelpers.h"
 
-ZStage::ZStage() :
+ZStage::ZStage(const char* name, int defaultStepper, const char* sfx) :
    initialized_(false),
    hub_(nullptr),
-   z_(UC2Defaults::ZAxID),
+   z_(defaultStepper),
    softLimits_(false),
-   originUm_(0.0)
+   originUm_(0.0),
+   name_(name),
+   sfx_(sfx)
 {
    SetErrorText(ERR_UC2_NO_HUB, "openUC2 hub not found: load openUC2-Hub and make it the parent of this device");
-   UC2Props::CreateAxisPreInitProperties(this, z_, "Z");
+   UC2Props::CreateAxisPreInitProperties(this, z_, sfx_);
 }
 
 ZStage::~ZStage()
@@ -30,8 +32,9 @@ int ZStage::Initialize()
    if (!hub_)
       return ERR_UC2_NO_HUB;
 
-   UC2Props::CreateAxisProperties(this, z_, "Z");
+   UC2Props::CreateAxisProperties(this, z_, sfx_);
    UC2Props::CreateOnOffProperty(this, "SoftLimits", softLimits_);
+   UC2Props::CreateHardLimitProperty(this, hub_, z_, sfx_);
 
    int ret = hub_->QueryPositions();
    if (ret != DEVICE_OK)
@@ -41,7 +44,7 @@ int ZStage::Initialize()
    }
 
    std::ostringstream oss;
-   oss << "UC2 Z Stage: stepper " << z_.stepperId << ", initial position z = " << hub_->GetPositionSteps(z_.stepperId) << " steps";
+   oss << name_ << ": stepper " << z_.stepperId << ", initial position z = " << hub_->GetPositionSteps(z_.stepperId) << " steps";
    LogMessage(oss.str(), true);
    hub_->AddPositionListener(this);
    initialized_ = true;
@@ -58,7 +61,7 @@ int ZStage::Shutdown()
 
 void ZStage::GetName(char* name) const
 {
-   CDeviceUtils::CopyLimitedString(name, g_ZStageName);
+   CDeviceUtils::CopyLimitedString(name, name_.c_str());
 }
 
 int ZStage::Forward(int ret)
@@ -165,10 +168,84 @@ int ZStage::SetOrigin()
    return ret;
 }
 
+// ---- sequencing (firmware stage scan; only for stepper 3, the firmware's scan Z axis) ----
+
+bool ZStage::CanSequence() const
+{
+   return hub_ && hub_->IsStageSequencingEnabled() && z_.stepperId == UC2Defaults::ZAxID;
+}
+
 int ZStage::IsStageSequenceable(bool& isSequenceable) const
 {
-   isSequenceable = false;
+   isSequenceable = CanSequence();
    return DEVICE_OK;
+}
+
+int ZStage::IsStageLinearSequenceable(bool& isSequenceable) const
+{
+   isSequenceable = CanSequence();
+   return DEVICE_OK;
+}
+
+int ZStage::GetStageSequenceMaxLength(long& nrEvents) const
+{
+   nrEvents = UC2Hub::MaxSequenceLength();
+   return DEVICE_OK;
+}
+
+int ZStage::ClearStageSequence()
+{
+   sequence_.clear();
+   return DEVICE_OK;
+}
+
+int ZStage::AddToStageSequence(double position)
+{
+   if ((long)sequence_.size() >= UC2Hub::MaxSequenceLength())
+      return DEVICE_SEQUENCE_TOO_LARGE;
+   sequence_.push_back(std::lround((position + originUm_) / z_.stepUm));
+   return DEVICE_OK;
+}
+
+int ZStage::SendStageSequence()
+{
+   return DEVICE_OK;   // the points go to the board with the scan command
+}
+
+int ZStage::SetStageLinearSequence(double dZ_um, long nSlices)
+{
+   if (!initialized_) return DEVICE_NOT_CONNECTED;
+   if (nSlices < 1 || nSlices > UC2Hub::MaxSequenceLength())
+      return DEVICE_SEQUENCE_TOO_LARGE;
+   double z = 0;
+   int ret = GetPositionUm(z);
+   if (ret != DEVICE_OK) return ret;
+   sequence_.clear();
+   for (long i = 0; i < nSlices; ++i)
+      sequence_.push_back(std::lround((z + i * dZ_um + originUm_) / z_.stepUm));
+   return DEVICE_OK;
+}
+
+int ZStage::StartStageSequence()
+{
+   if (!initialized_) return DEVICE_NOT_CONNECTED;
+   if (!CanSequence()) return DEVICE_UNSUPPORTED_COMMAND;
+   if (softLimits_)
+   {
+      for (long st : sequence_)
+         if (st < z_.MinSteps() || st > z_.MaxSteps())
+         {
+            SetErrorText(ERR_GOAL_POSITION_OUT_OF_BOUNDS, "Z sequence leaves the soft limits");
+            return ERR_GOAL_POSITION_OUT_OF_BOUNDS;
+         }
+   }
+   return Forward(hub_->StartZSequence(sequence_));
+}
+
+int ZStage::StopStageSequence()
+{
+   if (!initialized_) return DEVICE_NOT_CONNECTED;
+   return Forward(hub_->StopSequence());
 }
 
 bool ZStage::IsContinuousFocusDrive() const

@@ -61,6 +61,21 @@ returnState UC2Tools::parseJSon(const std::string& json)
         return DONE;
     }
 
+    if (firstKey == "stagescan")
+    {
+        // completion of a stage scan
+        if (extractIntValue(json, "frames", iVal)) scanFrames_ = iVal;
+        scanSuccess_ = extractIntValue(json, "success", iVal) ? iVal : 0;
+        scanRunning_ = false;
+        return STAGESCAN;
+    }
+
+    if (firstKey == "cam")
+    {
+        ++camFrames_;
+        return CAM;
+    }
+
     if (firstKey == "emergency")
     {
         emergency_ = extractIntValue(json, "active", iVal) && iVal == 1;
@@ -124,7 +139,10 @@ returnState UC2Tools::parseJSon(const std::string& json)
     }
 
     if (extractIntValue(json, "success", iVal))
+    {
+        lastSuccess_ = iVal;   // -1: the firmware does not know the task
         return MESSAGE_SUCCESS;
+    }
 
     return UNKNOWN;
 }
@@ -154,6 +172,29 @@ std::string UC2Tools::TagQid(const std::string& cmd, int qid)
 
 std::string UC2Tools::cmdFirmWareInfo() { return "{\"task\":\"/state_get\"}"; }
 std::string UC2Tools::cmdGetPos() { return "{\"task\":\"/motor_get\",\"position\":1}"; }
+std::string UC2Tools::cmdGetStatus() { return "{\"task\":\"/motor_get\"}"; }
+
+std::string UC2Tools::cmdStageScan(const std::vector<ScanPoint>& points, int tPre, int tPost, int tTrig, int speed, int acceleration)
+{
+    std::ostringstream oss;
+    oss << "{\"task\":\"/motor_act\",\"stagescan\":{\"coordinates\":[";
+    for (size_t i = 0; i < points.size(); ++i)
+    {
+        const ScanPoint& p = points[i];
+        if (i) oss << ",";
+        oss << "{\"x\":" << p.x << ",\"y\":" << p.y;
+        if (p.hasZ) oss << ",\"z\":" << p.z;
+        oss << "}";
+    }
+    oss << "],\"tPre\":" << tPre << ",\"tPost\":" << tPost << ",\"tTrig\":" << tTrig
+        << ",\"speed\":" << std::abs(speed);
+    if (acceleration > 0) oss << ",\"acceleration\":" << acceleration;
+    oss << ",\"led\":0,\"illumination\":[0,0,0,0,0],\"stopped\":0}}";
+    return oss.str();
+}
+
+std::string UC2Tools::cmdStopStageScan() { return "{\"task\":\"/motor_act\",\"stagescan\":{\"stopped\":1}}"; }
+
 std::string UC2Tools::cmdLaserInfo() { return "{\"task\":\"/laser_get\"}"; }
 std::string UC2Tools::cmdModules() { return "{\"task\":\"/modules_get\"}"; }
 
@@ -267,6 +308,8 @@ std::string UC2Tools::returnStateToString(returnState state)
     case RETURN:            return "RETURN";
     case EMERGENCY:         return "EMERGENCY";
     case MODULES:           return "MODULES";
+    case STAGESCAN:         return "STAGESCAN";
+    case CAM:               return "CAM";
     default:                return "INVALID_STATE";
     }
 }
@@ -360,6 +403,12 @@ bool UC2Tools::updateStepper(const std::string& jsonString)
     Stepper& s = steppers_[id];
     if (extractLongValue(jsonString, "position", lval)) { s.position = lval; ++s.positionUpdates; }
     if (extractIntValue(jsonString, "isActivated", ival)) s.isActivated = ival == 1;
+    if (extractIntValue(jsonString, "hardLimitTriggered", ival))
+    {
+        s.hardLimitKnown = true;
+        s.hardLimitTriggered = ival == 1;
+        if (extractIntValue(jsonString, "hardLimitEnabled", ival)) s.hardLimitEnabled = ival == 1;
+    }
     // isDone:0 is only the acknowledgement of a new move; only isDone:1 ends it
     if (extractIntValue(jsonString, "isDone", ival) && ival == 1) s.isMoving = false;
     return true;

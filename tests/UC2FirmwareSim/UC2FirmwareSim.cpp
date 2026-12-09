@@ -18,12 +18,17 @@
 //   FirmwareName  identifier_name reported by /state_get
 //   Emergency     1 = send an e-stop message and stop all axes, 0 = release it
 //   ExternalMoveX set the X position counter without a command (joystick)
-// Read-only properties for assertions: LastCommand, CommandCount, LaserValues.
+//   HardLimitX    1 = report X's hard limit as triggered in the full /motor_get status
+//   RejectTask    answer this task (e.g. "/ledarr_act") like firmware without it: {"qid":-1,"success":-1}
+// Read-only properties for assertions: LastCommand, CommandCount, LaserValues, ScanCount.
+// Stage scans ("stagescan" with "coordinates") are executed: per point move, tPre, {"cam":1,"frame":n},
+// tTrig + tPost, then {"stagescan":true,"frames":N,...,"success":1}.
 ///////////////////////////////////////////////////////////////////////////////
 
 #include "DeviceBase.h"
 #include "ModuleInterface.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <deque>
@@ -110,6 +115,10 @@ public:
       AddAllowedValue("Emergency", "1");
       CreateProperty("ExternalMoveX", "0", MM::Integer, false, new CPropertyAction(this, &UC2FirmwareSim::OnExternalMoveX));
       CreateProperty("LaserValues", "", MM::String, true, new CPropertyAction(this, &UC2FirmwareSim::OnLaserValues));
+      CreateProperty("HardLimitX", "0", MM::Integer, false, new CPropertyAction(this, &UC2FirmwareSim::OnHardLimitX));
+      CreateProperty("RejectTask", "", MM::String, false, new CPropertyAction(this, &UC2FirmwareSim::OnRejectTask));
+      CreateProperty("ScanCount", "0", MM::Integer, true, new CPropertyAction(this, &UC2FirmwareSim::OnScanCount));
+      CreateProperty("LastScan", "", MM::String, true, new CPropertyAction(this, &UC2FirmwareSim::OnLastScan));
       CreateProperty("LastCommand", "", MM::String, true, new CPropertyAction(this, &UC2FirmwareSim::OnLastCommand));
       CreateProperty("CommandCount", "0", MM::Integer, true, new CPropertyAction(this, &UC2FirmwareSim::OnCommandCount));
       initialized_ = true;
@@ -215,6 +224,19 @@ public:
       }
       return DEVICE_OK;
    }
+   int OnHardLimitX(MM::PropertyBase* p, MM::ActionType a) { return IntProp(p, a, hardLimitX_); }
+   int OnScanCount(MM::PropertyBase* p, MM::ActionType a) { return IntProp(p, a, scanCount_); }
+   int OnLastScan(MM::PropertyBase* p, MM::ActionType a)
+   {
+      if (a == MM::BeforeGet) { std::lock_guard<std::mutex> lock(mutex_); p->Set(lastScan_.c_str()); }
+      return DEVICE_OK;
+   }
+   int OnRejectTask(MM::PropertyBase* p, MM::ActionType a)
+   {
+      if (a == MM::BeforeGet) p->Set(rejectTask_.c_str());
+      else if (a == MM::AfterSet) p->Get(rejectTask_);
+      return DEVICE_OK;
+   }
    int OnLaserValues(MM::PropertyBase* p, MM::ActionType a)
    {
       if (a == MM::BeforeGet)
@@ -251,6 +273,27 @@ private:
    long emergency_;
    long laserVal_[NumLasers];
    std::map<long, std::set<int>> pending_;   // qid -> axes still moving
+   long hardLimitX_ = 0;
+   long scanCount_ = 0;
+   std::string lastScan_;
+   std::string rejectTask_;
+
+   struct ScanEvent { double tMs; long x, y, z; bool hasZ; };
+   std::vector<ScanEvent> scan_;
+   size_t scanNext_ = 0;
+   double scanEndMs_ = 0;
+   Clock::time_point scanStart_{};
+   bool scanRunning_ = false;
+   long scanQid_ = 0;
+
+   void FinishScan(bool aborted)
+   {
+      std::ostringstream s;
+      s << "{\"stagescan\":true,\"frames\":" << scanNext_ << ",\"moveTimeouts\":0,\"aborted\":" << (aborted ? 1 : 0)
+        << ",\"qid\":" << scanQid_ << ",\"success\":" << (aborted ? 0 : 1) << "}";
+      Send(s.str());
+      scanRunning_ = false;
+   }
    std::string fwName_;
    std::string lastCommand_;
    long commandCount_;
@@ -288,6 +331,23 @@ private:
    void Advance()
    {
       const auto now = Clock::now();
+      if (scanRunning_)
+      {
+         const double t = std::chrono::duration<double, std::milli>(now - scanStart_).count();
+         while (scanNext_ < scan_.size() && t >= scan_[scanNext_].tMs)
+         {
+            const ScanEvent& e = scan_[scanNext_];
+            axes_[1].targetPos = e.x; axes_[1].moving = false;
+            axes_[2].targetPos = e.y; axes_[2].moving = false;
+            if (e.hasZ) { axes_[3].targetPos = e.z; axes_[3].moving = false; }
+            std::ostringstream c;
+            c << "{\"cam\":1,\"frame\":" << scanNext_ << "}";
+            Send(c.str());
+            ++scanNext_;
+         }
+         if (scanNext_ >= scan_.size() && t >= scanEndMs_)
+            FinishScan(false);
+      }
       for (int id = 0; id < NumSteppers; ++id)
       {
          SimAxis& ax = axes_[id];
@@ -332,6 +392,12 @@ private:
       long qid = 0;
       FindLong(cmd, "qid", qid);
 
+      if (!rejectTask_.empty() && cmd.find("\"" + rejectTask_ + "\"") != std::string::npos)
+      {
+         Send("{\"qid\":-1,\"success\":-1}");
+         return;
+      }
+
       if (cmd.find("\"/state_get\"") != std::string::npos)
       {
          std::ostringstream s;
@@ -348,15 +414,68 @@ private:
       }
       else if (cmd.find("\"/motor_get\"") != std::string::npos)
       {
+         const bool full = cmd.find("\"position\"") == std::string::npos;   // without "position":1 -> full status
          std::ostringstream s;
          s << "{\"motor\":{\"steppers\":[";
          for (int id = 0; id < NumSteppers; ++id)
          {
             if (id) s << ",";
-            s << "{\"stepperid\":" << id << ",\"position\":" << axes_[id].Position(now) << "}";
+            s << "{\"stepperid\":" << id << ",\"position\":" << axes_[id].Position(now);
+            if (full)
+               s << ",\"isRunning\":" << (axes_[id].moving ? 1 : 0) << ",\"hardLimitEnabled\":1,\"hardLimitPolarity\":1,\"hardLimitTriggered\":"
+                 << ((id == 1 && hardLimitX_) ? 1 : 0);
+            s << "}";
          }
          s << "]},\"qid\":" << Q(qid) << "}";
          Send(s.str());
+      }
+      else if (cmd.find("\"/motor_act\"") != std::string::npos && cmd.find("\"stagescan\"") != std::string::npos)
+      {
+         long v = 0;
+         if (FindLong(cmd, "stopped", v) && v == 1 && cmd.find("\"coordinates\"") == std::string::npos)
+         {
+            if (scanRunning_) FinishScan(true);
+            return;
+         }
+         if (scanRunning_ || emergency_) return;
+         long tPre = 0, tPost = 0, tTrig = 1, speed = 20000;
+         FindLong(cmd, "tPre", tPre);
+         FindLong(cmd, "tPost", tPost);
+         FindLong(cmd, "tTrig", tTrig);
+         FindLong(cmd, "speed", speed);
+         if (speed <= 0) speed = 20000;
+         scan_.clear();
+         double t = 0;
+         long px = axes_[1].Position(now), py = axes_[2].Position(now), pz = axes_[3].Position(now);
+         size_t from = cmd.find("\"coordinates\"");
+         size_t end = cmd.find(']', from);
+         while (from != std::string::npos)
+         {
+            size_t b = cmd.find('{', from);
+            if (b == std::string::npos || b > end) break;
+            size_t e = cmd.find('}', b);
+            const std::string el = cmd.substr(b, e - b + 1);
+            ScanEvent ev{};
+            FindLong(el, "x", ev.x);
+            FindLong(el, "y", ev.y);
+            ev.hasZ = FindLong(el, "z", ev.z);
+            long d = std::max(std::labs(ev.x - px), std::labs(ev.y - py));
+            if (ev.hasZ) d = std::max(d, std::labs(ev.z - pz));
+            t += 1000.0 * d / speed + tPre;
+            ev.tMs = t;
+            t += std::max(tTrig, 1L) + tPost;
+            px = ev.x; py = ev.y; if (ev.hasZ) pz = ev.z;
+            scan_.push_back(ev);
+            from = e + 1;
+         }
+         ++scanCount_;
+         lastScan_ = cmd;
+         scanNext_ = 0;
+         scanEndMs_ = t;
+         scanStart_ = now;
+         scanQid_ = qid;
+         scanRunning_ = true;
+         SendDone(qid);
       }
       else if (cmd.find("\"/motor_act\"") != std::string::npos && cmd.find("\"setpos\"") != std::string::npos)
       {
@@ -483,9 +602,8 @@ private:
       }
       else
       {
-         std::ostringstream s;
-         s << "{\"return\":0,\"error\":\"unknown task\",\"qid\":" << Q(qid) << "}";
-         Send(s.str());
+         // what the firmware sends for a task it does not know
+         Send("{\"qid\":-1,\"success\":-1}");
       }
    }
 };

@@ -32,6 +32,7 @@
   <ItemGroup>
     <ClInclude Include="Laser.h" />
     <ClInclude Include="LEDMatrix.h" />
+    <ClInclude Include="ObjectiveSlider.h" />
     <ClInclude Include="openUC2.h" />
     <ClInclude Include="UC2Defaults.h" />
     <ClInclude Include="UC2Hub.h" />
@@ -44,6 +45,7 @@
   <ItemGroup>
     <ClCompile Include="Laser.cpp" />
     <ClCompile Include="LEDMatrix.cpp" />
+    <ClCompile Include="ObjectiveSlider.cpp" />
     <ClCompile Include="openUC2.cpp" />
     <ClCompile Include="UC2Hub.cpp" />
     <ClCompile Include="UC2SerialResponseParser.cpp" />

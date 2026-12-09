@@ -9,6 +9,8 @@ Micro-Manager device adapter for openUC2 microscopes driven by the UC2 ESP32 fir
 | `openUC2-XYStage` | XY stage | Steppers X (id 1) and Y (id 2), moved together in one command |
 | `openUC2-ZStage` | Stage (focus) | Stepper Z (id 3) |
 | `openUC2-Laser1` … `Laser4` | Shutter | Firmware laser ids 0–3; open/close switches the laser, `UC2LaserPower` / `PowerPercent` set the power |
+| `openUC2-Stage` | Stage | One more axis on any stepper (default 0 = A axis), e.g. a rotator or extra focus |
+| `openUC2-ObjectiveSlider` | State device | Objective slider / turret / filter slider on one stepper (default A axis), positions in steps |
 | `openUC2-LEDMatrix` | Shutter | LED matrix: open shows `Pattern` (Fill, Left, Right, Top, Bottom, Rings, Circles) in `Red`/`Green`/`Blue` |
 
 Tested on firmware `UC2_Feather v2026.0.0-beta.4` (`esp32_UC2_canopen_standalone_v4`) with Micro-Manager 2.0.3
@@ -48,6 +50,35 @@ Example configurations: `UC2_NoCam_Port5.cfg`, `UC2_Daheng_Port5.cfg` (adjust th
   which many boards do not wire; `Laser2`–`Laser4` are ids 1–3 (the firmware's `LASER1`–`LASER3`).
 - At start-up the devices take over the laser state the board reports; nothing is switched.
 
+### Objective slider
+- Pre-init: `StepperId` (default 0, the A axis) and `NumberOfPositions` (2–10).
+- Set the absolute stepper position of each slot in `Position-N-Steps` (all 0 by default, so nothing moves until
+  they are set); labels default to `Position-1` … and can be renamed as usual.
+- `Home` → `Start` homes the axis with `HomeSpeed`/`HomeDirection` (default `NEG`)/`HomePolarity`/`HomeTimeout`;
+  `Speed` and `Acceleration` apply to slot changes.
+- The current firmware has no `/objective_act` any more (it answers "unknown task"); this device uses plain
+  stepper moves and works with any firmware.
+
+### Extra axis / rotator
+`openUC2-Stage` is the Z stage on another stepper: pre-init `StepperId` (default 0) and `StepSizeUm`. For a
+rotator set `StepSizeUm` to the angle per step; positions then read in degrees.
+
+### Stage sequencing (hardware-timed stage scans)
+With the hub's `StageSequencing` = `On`, the XY stage (steppers 1/2) and the Z stage (stepper 3) report
+themselves as sequenceable (max. 150 points; Z also linear sequences). Micro-Manager then hands whole position
+lists to the adapter, which sends them as one firmware stage scan: at every point the board moves, waits
+`SequenceSettleMs`, fires the camera trigger (`SequenceTriggerMs` pulse), waits `SequenceExposureMs` and moves
+on. XY and Z lists started together become one scan. The scan starts `SequenceStartDelayMs` (default 200 ms)
+after Micro-Manager starts the sequence, so the camera can arm first.
+
+- The camera must run in external-trigger mode and be wired to the board's camera trigger output
+  (`CAMERA_TRIGGER_PIN` in the firmware's pin configuration). Boards without one only send `{"cam":1}`
+  notifications, which the hub counts in `SequenceTriggers`.
+- `SequenceSpeed`/`SequenceAcceleration` set the moves of the scan; all lights are switched off by the firmware
+  during the scan (illumination per point is not used).
+- `SequenceStatus` shows `Waiting`, `Running` or `stage scan finished: N frames, complete|aborted ...`.
+- Only steppers 1/2/3 can be scanned (fixed in the firmware); with other `StepperId`s the stages are not sequenceable.
+
 ### LED matrix
 - Open/close switches the pattern on/off; changing `Pattern`, `Radius`, `Red`, `Green` or `Blue` while it is on
   is applied at once.
@@ -70,13 +101,16 @@ Example configurations: `UC2_NoCam_Port5.cfg`, `UC2_Daheng_Port5.cfg` (adjust th
   and finishes the move as soon as the axis is at its target (or has stopped, or after a hard timeout).
 - The hub asks for the positions every `PositionRefreshMs` (default 500, 0 = off) while no axis moves, so
   joystick moves are seen, and reports changes through Micro-Manager's stage position callbacks.
+- `HardLimitX`/`Y`/`Z` show the endstop state from the board (`OK`, `Triggered`, `Disabled`, `Unknown`); it is read
+  at start-up and with every 4th position refresh.
 - If the board reports an emergency stop (`EmergencyStop` = `Active`), moves and switching lasers on are refused
   until it is released.
 
 ### Protocol notes
 Every command carries a `qid`; the firmware echoes it, which is how answers are matched to commands. Older
 firmware without qid echo still works (answers without a qid are accepted). A `{"return":0,"error":...}` answer
-makes the command fail with the firmware's text.
+makes the command fail with the firmware's text; `{"qid":-1,"success":-1}` (task unknown to the firmware) makes
+it fail at once with "not supported by this firmware".
 
 ## Compile-time settings
 
@@ -105,11 +139,12 @@ runs the simulator tests and uploads the DLL as an artifact.
 ## Testing without hardware
 
 `tests/UC2FirmwareSim` is a Micro-Manager serial port device that emulates the firmware as measured on a real
-board (qid echo, move acknowledgements and done messages, setpos, homing, lasers, LED matrix, module list) and can
-inject faults (`Mute`, `DropIsDone`, `LegacyFirmware`, `FirmwareName`, `Emergency`, `ExternalMoveX`).
+board (qid echo, move acknowledgements and done messages, setpos, homing, lasers, LED matrix, module list, full
+status with hard limits, coordinate stage scans with trigger notifications) and can inject faults (`Mute`,
+`DropIsDone`, `LegacyFirmware`, `FirmwareName`, `Emergency`, `ExternalMoveX`, `HardLimitX`, `RejectTask`).
 `tests/test_adapter_sim.py` loads it together with the adapter in [pymmcore](https://pypi.org/project/pymmcore/)
-and checks initialisation, detection, moves, origin, soft limits, homing, e-stop, position refresh, lasers and the
-LED matrix:
+and checks initialisation, detection, moves, origin, soft limits, homing, e-stop, position refresh, hard limits,
+unsupported tasks, lasers, the LED matrix, the objective slider, the extra axis and stage sequencing (32 tests):
 
 ```powershell
 msbuild tests\UC2FirmwareSim\UC2FirmwareSim.vcxproj /p:Configuration=Release /p:Platform=x64 /p:MMCoreAndDevicesDir=C:\path\to\mmCoreAndDevices /p:SolutionDir=C:\path\to\output\
@@ -127,5 +162,8 @@ installation of the same interface version (`MM_DIR`) and the port (`UC2_PORT`).
 
 ## Known limitations
 - Homing longer than Micro-Manager's `Core-TimeoutMs` (default 5 s) makes `waitForDevice` report a timeout; raise that core property if needed.
-- No hardware triggering or stage sequencing; no laser despeckle, single-LED or motor enable control.
-- Hard-limit (endstop) status is not shown; there is no check of a minimum firmware version.
+- Not supported because the current firmware has no such commands: heater/temperature (`/heat_act`), the
+  firmware objective controller (`/objective_act`), the CAN rotator task (`/rotator_act`). Galvo, laser
+  despeckle/strobe, single LEDs, motor enable and strobed sweeps are not implemented.
+- Lasers and the LED matrix are not sequenceable; stage scans run with all lights off.
+- There is no check of a minimum firmware version.

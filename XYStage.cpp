@@ -38,6 +38,8 @@ int XYStage::Initialize()
    UC2Props::CreateAxisProperties(this, x_, "X");
    UC2Props::CreateAxisProperties(this, y_, "Y");
    UC2Props::CreateOnOffProperty(this, "SoftLimits", softLimits_);
+   UC2Props::CreateHardLimitProperty(this, hub_, x_, "X");
+   UC2Props::CreateHardLimitProperty(this, hub_, y_, "Y");
 
    int ret = hub_->QueryPositions();
    if (ret != DEVICE_OK)
@@ -193,10 +195,58 @@ int XYStage::SetYOrigin()
    return Forward(hub_->SetPositions({ { y_.stepperId, 0L } }));
 }
 
+// ---- sequencing (firmware stage scan; the firmware scans steppers 1 and 2) ----
+
 int XYStage::IsXYStageSequenceable(bool& isSequenceable) const
 {
-   isSequenceable = false;
+   isSequenceable = hub_ && hub_->IsStageSequencingEnabled() &&
+                    x_.stepperId == UC2Defaults::XAxID && y_.stepperId == UC2Defaults::YAxID;
    return DEVICE_OK;
+}
+
+int XYStage::GetXYStageSequenceMaxLength(long& nrEvents) const
+{
+   nrEvents = UC2Hub::MaxSequenceLength();
+   return DEVICE_OK;
+}
+
+int XYStage::ClearXYStageSequence()
+{
+   sequence_.clear();
+   return DEVICE_OK;
+}
+
+int XYStage::AddToXYStageSequence(double positionX, double positionY)
+{
+   if ((long)sequence_.size() >= UC2Hub::MaxSequenceLength())
+      return DEVICE_SEQUENCE_TOO_LARGE;
+   sequence_.push_back(ConvertPositionUmToSteps(positionX, positionY));
+   return DEVICE_OK;
+}
+
+int XYStage::SendXYStageSequence()
+{
+   return DEVICE_OK;   // the points go to the board with the scan command
+}
+
+int XYStage::StartXYStageSequence()
+{
+   if (!initialized_) return DEVICE_NOT_CONNECTED;
+   bool ok = false;
+   IsXYStageSequenceable(ok);
+   if (!ok) return DEVICE_UNSUPPORTED_COMMAND;
+   for (const auto& p : sequence_)
+   {
+      int ret = CheckLimits(p.first, p.second);
+      if (ret != DEVICE_OK) return ret;
+   }
+   return Forward(hub_->StartXYSequence(sequence_));
+}
+
+int XYStage::StopXYStageSequence()
+{
+   if (!initialized_) return DEVICE_NOT_CONNECTED;
+   return Forward(hub_->StopSequence());
 }
 
 void XYStage::OnUC2PositionsChanged()

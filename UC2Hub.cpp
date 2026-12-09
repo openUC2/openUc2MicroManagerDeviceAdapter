@@ -5,6 +5,7 @@
 #include "UC2SerialResponseParser.h"
 #include "UC2Tools.h"
 #include "UC2Defaults.h"
+#include "UC2PropertyHelpers.h"
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -23,7 +24,19 @@ UC2Hub::UC2Hub() :
    port_("Undefined"),
    nextQid_(1),
    positionRefreshMs_(UC2Defaults::PositionRefreshMs),
-   stopReader_(false)
+   stopReader_(false),
+   refreshCount_(0),
+   sequencingEnabled_(false),
+   seqSettleMs_(20),
+   seqExposureMs_(20),
+   seqTriggerMs_(1),
+   seqStartDelayMs_(200),
+   seqSpeed_(UC2Defaults::AxSpeed),
+   seqAcceleration_(0),
+   seqScheduled_(false),
+   seqHasXY_(false),
+   seqHasZ_(false),
+   seqStatus_("Idle")
 {
    SetErrorText(ERR_NO_PORT_SET, "openUC2 hub: no serial port selected");
    SetErrorText(ERR_UC2_NO_ANSWER, "No answer from the openUC2 board");
@@ -178,6 +191,7 @@ int UC2Hub::Initialize()
    CreateProperty("PositionRefreshMs", std::to_string(positionRefreshMs_).c_str(), MM::Integer, false,
                   new CPropertyAction(this, &UC2Hub::OnPositionRefresh));
    SetPropertyLimits("PositionRefreshMs", 0, 10000);
+   CreateSequencingProperties();
 
    stopReader_ = false;
    reader_ = std::thread(&UC2Hub::ReaderLoop, this);
@@ -312,7 +326,9 @@ int UC2Hub::QueryOptionalInfo()
       LogMessage("Firmware did not report its modules (/modules_get)");
    if (SendJsonCommandAndWait(UC2Tools::cmdLaserInfo(), { LASER }, UC2Defaults::FirmwareAttemptTimeoutMs) != DEVICE_OK)
       LogMessage("Firmware did not report its lasers (/laser_get)");
-   QueryPositions();
+   // full status: positions plus hard limit state
+   if (SendJsonCommandAndWait(UC2Tools::cmdGetStatus(), { MOTOR }, UC2Defaults::CommandAnswerTimeoutMs) != DEVICE_OK)
+      QueryPositions();
    return DEVICE_OK;
 }
 
@@ -354,6 +370,8 @@ int UC2Hub::SendJsonCommandAndWait(const std::string& jsonCmd, std::initializer_
    if (ret != DEVICE_OK)
       return ret;
 
+   returnState localReceived = UNKNOWN;
+   if (!received) received = &localReceived;
    const auto start = std::chrono::steady_clock::now();
    while (true)
    {
@@ -365,7 +383,8 @@ int UC2Hub::SendJsonCommandAndWait(const std::string& jsonCmd, std::initializer_
       {
          if (!failed)
             return DEVICE_OK;
-         std::string err = uctool_.GetLastError();
+         std::string err = (received && *received == MESSAGE_SUCCESS) ? std::string("not supported by this firmware")
+                                                                       : uctool_.GetLastError();
          if (err.empty()) err = uctool_.GetLastDoneState();
          std::string msg = "openUC2 firmware rejected " + jsonCmd + ": " + err;
          LogMessage(msg);
@@ -420,8 +439,27 @@ bool UC2Hub::ProcessMessages(int qid, std::initializer_list<returnState> expecte
          LogMessage(std::string("openUC2 emergency stop ") + (uctool_.IsEmergencyActive() ? "ACTIVE: " : "released: ") + msg);
       }
 
+      if (st == STAGESCAN)
+      {
+         std::ostringstream oss;
+         oss << "stage scan finished: " << uctool_.GetScanFrames() << " frames, "
+             << (uctool_.GetScanSuccess() == 1 ? "complete" : "aborted or move timeouts");
+         seqStatus_ = oss.str();
+         LogMessage("openUC2 " + seqStatus_);
+         RequestPositions();   // the scan moved the stage without position reports
+      }
+
       if (qid <= 0 || matched)
          continue;
+
+      // {"qid":-1,"success":-1}: the firmware does not know the task it was just sent
+      if (st == MESSAGE_SUCCESS && msgQid == -1 && uctool_.GetLastSuccess() == -1)
+      {
+         matched = true;
+         if (failed) *failed = true;
+         if (received) *received = st;
+         continue;
+      }
 
       // answer to our command: same qid; firmware that does not echo qids sends none (or 0)
       const bool ours = (msgQid == qid);
@@ -752,8 +790,16 @@ void UC2Hub::ReaderLoop()
             for (int i = 0; i < UC2Tools::NumSteppers; ++i)
                anyMoving = anyMoving || uctool_.GetStepper(i).isMoving;
             if (!anyMoving)
-               RequestPositions();
+            {
+               // every 4th refresh asks for the full status (hard limits)
+               if (++refreshCount_ % 4 == 0)
+                  SendJsonCommand(UC2Tools::cmdGetStatus());
+               else
+                  RequestPositions();
+            }
          }
+         if (seqScheduled_ && now >= seqSendAt_)
+            SendScheduledSequence();
       }
       NotifyPositionListeners();
    }
@@ -774,4 +820,165 @@ void UC2Hub::NotifyPositionListeners()
    std::lock_guard<std::mutex> guard(listenerMutex_);
    for (UC2PositionListener* l : listeners_)
       l->OnUC2PositionsChanged();
+}
+
+std::string UC2Hub::GetHardLimitState(int stepperId)
+{
+   std::lock_guard<std::recursive_mutex> guard(ioMutex_);
+   if (!UC2Tools::IsValidStepper(stepperId)) return "Unknown";
+   PollSerial();
+   const Stepper& s = uctool_.GetStepper(stepperId);
+   if (!s.hardLimitKnown) return "Unknown";
+   if (!s.hardLimitEnabled) return "Disabled";
+   return s.hardLimitTriggered ? "Triggered" : "OK";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stage sequencing
+// ---------------------------------------------------------------------------------------------
+
+void UC2Hub::CreateSequencingProperties()
+{
+   CreateProperty("StageSequencing", sequencingEnabled_ ? "On" : "Off", MM::String, false,
+      new MM::ActionLambda([this](MM::PropertyBase* p, MM::ActionType e) { return UC2Props::HandleOnOff(p, e, sequencingEnabled_); }));
+   AddAllowedValue("StageSequencing", "On");
+   AddAllowedValue("StageSequencing", "Off");
+
+   struct IntProp { const char* name; int* value; int max; };
+   const IntProp props[] = {
+      { "SequenceSettleMs", &seqSettleMs_, 60000 },        // firmware tPre: after the move, before the trigger
+      { "SequenceExposureMs", &seqExposureMs_, 60000 },    // firmware tPost: after the trigger, before the next move
+      { "SequenceTriggerMs", &seqTriggerMs_, 1000 },       // trigger pulse width (firmware minimum 1 ms)
+      { "SequenceStartDelayMs", &seqStartDelayMs_, 10000 },// time for the camera to arm before the scan starts
+      { "SequenceSpeed", &seqSpeed_, UC2Defaults::AxMaxSpeed },
+      { "SequenceAcceleration", &seqAcceleration_, UC2Defaults::AxMaxAcceleration } };
+   for (const IntProp& ip : props)
+   {
+      int* v = ip.value;
+      CreateProperty(ip.name, std::to_string(*v).c_str(), MM::Integer, false,
+         new MM::ActionLambda([v](MM::PropertyBase* p, MM::ActionType e) { return UC2Props::HandleInt(p, e, *v); }));
+      SetPropertyLimits(ip.name, 0, ip.max);
+   }
+
+   CreateProperty("SequenceStatus", seqStatus_.c_str(), MM::String, true,
+      new MM::ActionLambda([this](MM::PropertyBase* p, MM::ActionType e) {
+         if (e == MM::BeforeGet)
+         {
+            std::lock_guard<std::recursive_mutex> guard(ioMutex_);
+            PollSerial();
+            p->Set(seqStatus_.c_str());
+         }
+         return DEVICE_OK;
+      }));
+   CreateProperty("SequenceTriggers", "0", MM::Integer, true,
+      new MM::ActionLambda([this](MM::PropertyBase* p, MM::ActionType e) {
+         if (e == MM::BeforeGet)
+         {
+            std::lock_guard<std::recursive_mutex> guard(ioMutex_);
+            PollSerial();
+            p->Set(static_cast<long>(uctool_.GetCamFrames()));
+         }
+         return DEVICE_OK;
+      }));
+}
+
+int UC2Hub::StartXYSequence(const std::vector<std::pair<long, long>>& points)
+{
+   std::lock_guard<std::recursive_mutex> guard(ioMutex_);
+   if (points.empty()) return DEVICE_OK;
+   PollSerial();
+   int ret = CheckEmergency();
+   if (ret != DEVICE_OK) return ret;
+   seqXY_ = points;
+   seqHasXY_ = true;
+   if (!seqScheduled_)
+   {
+      seqScheduled_ = true;
+      seqSendAt_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(seqStartDelayMs_);
+      seqStatus_ = "Waiting";
+   }
+   return DEVICE_OK;
+}
+
+int UC2Hub::StartZSequence(const std::vector<long>& points)
+{
+   std::lock_guard<std::recursive_mutex> guard(ioMutex_);
+   if (points.empty()) return DEVICE_OK;
+   PollSerial();
+   int ret = CheckEmergency();
+   if (ret != DEVICE_OK) return ret;
+   seqZ_ = points;
+   seqHasZ_ = true;
+   if (!seqScheduled_)
+   {
+      seqScheduled_ = true;
+      seqSendAt_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(seqStartDelayMs_);
+      seqStatus_ = "Waiting";
+   }
+   return DEVICE_OK;
+}
+
+void UC2Hub::SendScheduledSequence()
+{
+   std::lock_guard<std::recursive_mutex> guard(ioMutex_);
+   seqScheduled_ = false;
+   if (!seqHasXY_ && !seqHasZ_)
+      return;
+
+   size_t n = 0;
+   if (seqHasXY_) n = seqXY_.size();
+   if (seqHasZ_)
+   {
+      if (seqHasXY_ && seqZ_.size() != n)
+      {
+         std::ostringstream oss;
+         oss << "stage sequence not started: XY has " << seqXY_.size() << " points, Z has " << seqZ_.size();
+         seqStatus_ = oss.str();
+         LogMessage(seqStatus_);
+         seqHasXY_ = seqHasZ_ = false;
+         return;
+      }
+      n = seqZ_.size();
+   }
+
+   const long x0 = uctool_.GetPos(UC2Defaults::XAxID);
+   const long y0 = uctool_.GetPos(UC2Defaults::YAxID);
+   std::vector<ScanPoint> points(n);
+   for (size_t i = 0; i < n; ++i)
+   {
+      points[i].x = seqHasXY_ ? seqXY_[i].first : x0;
+      points[i].y = seqHasXY_ ? seqXY_[i].second : y0;
+      points[i].hasZ = seqHasZ_;
+      points[i].z = seqHasZ_ ? seqZ_[i] : 0;
+   }
+   seqHasXY_ = seqHasZ_ = false;
+
+   uctool_.SetScanRunning(true);
+   int ret = SendJsonCommand(UC2Tools::cmdStageScan(points, seqSettleMs_, seqExposureMs_, seqTriggerMs_, seqSpeed_, seqAcceleration_));
+   if (ret != DEVICE_OK)
+   {
+      uctool_.SetScanRunning(false);
+      seqStatus_ = "Error sending the stage scan";
+      LogMessage(seqStatus_);
+      return;
+   }
+   seqStatus_ = "Running";
+}
+
+int UC2Hub::StopSequence()
+{
+   std::lock_guard<std::recursive_mutex> guard(ioMutex_);
+   PollSerial();
+   seqHasXY_ = seqHasZ_ = false;
+   if (seqScheduled_)
+   {
+      seqScheduled_ = false;
+      seqStatus_ = "Idle";
+      return DEVICE_OK;
+   }
+   if (!uctool_.IsScanRunning())
+      return DEVICE_OK;
+   int ret = SendJsonCommand(UC2Tools::cmdStopStageScan());
+   RequestPositions();
+   return ret;
 }

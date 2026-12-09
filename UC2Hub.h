@@ -7,6 +7,7 @@
 #include "UC2Tools.h"
 #include "UC2SerialResponseParser.h"
 #include <atomic>
+#include <chrono>
 #include <string>
 #include <thread>
 #include <vector>
@@ -126,6 +127,22 @@ public:
 
    bool IsEmergencyActive();
 
+   /// <summary>
+   /// Hard limit state of an axis: "Triggered", "OK", "Disabled" or "Unknown" (from the periodic full status)
+   /// </summary>
+   std::string GetHardLimitState(int stepperId);
+
+   // ---------------------------------------------------------------------------------------------
+   // Stage sequencing (firmware coordinate stage scan). The firmware moves steppers 1/2/3 (X/Y/Z)
+   // through the points and fires the camera trigger at each one. XY and Z parts started together
+   // are sent as one scan, SequenceStartDelayMs after the first start.
+   // ---------------------------------------------------------------------------------------------
+   bool IsStageSequencingEnabled() const { return sequencingEnabled_; }
+   static long MaxSequenceLength() { return 150; }   // keeps the command inside the firmware's 8 kB input buffer
+   int StartXYSequence(const std::vector<std::pair<long, long>>& points);
+   int StartZSequence(const std::vector<long>& points);
+   int StopSequence();
+
    // ---------------------------------------------------------------------------------------------
    // Lasers
    // ---------------------------------------------------------------------------------------------
@@ -153,6 +170,23 @@ private:
    std::mutex listenerMutex_;
    std::vector<UC2PositionListener*> listeners_;
    std::vector<long> notifiedPositions_;
+   int refreshCount_;
+
+   // stage sequencing
+   bool sequencingEnabled_;
+   int seqSettleMs_;
+   int seqExposureMs_;
+   int seqTriggerMs_;
+   int seqStartDelayMs_;
+   int seqSpeed_;
+   int seqAcceleration_;
+   bool seqScheduled_;
+   std::chrono::steady_clock::time_point seqSendAt_;
+   std::vector<std::pair<long, long>> seqXY_;
+   std::vector<long> seqZ_;
+   bool seqHasXY_;
+   bool seqHasZ_;
+   std::string seqStatus_;
 
    int CheckFirmware();
    int QueryOptionalInfo();
@@ -165,6 +199,8 @@ private:
    void ReaderLoop();
    void NotifyPositionListeners();
    int CheckEmergency();
+   void SendScheduledSequence();
+   void CreateSequencingProperties();
 };
 
 #endif // _UC2HUB_H_

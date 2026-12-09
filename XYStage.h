@@ -7,6 +7,7 @@
 #include "UC2Defaults.h"
 #include "UC2Hub.h"
 #include "UC2PropertyHelpers.h"
+#include <vector>
 
 
 //////////////////////////////////////////////////
@@ -41,6 +42,12 @@ public:
    int SetXOrigin() override;
    int SetYOrigin() override;
    int IsXYStageSequenceable(bool& isSequenceable) const override;
+   int GetXYStageSequenceMaxLength(long& nrEvents) const override;
+   int StartXYStageSequence() override;
+   int StopXYStageSequence() override;
+   int ClearXYStageSequence() override;
+   int AddToXYStageSequence(double positionX, double positionY) override;
+   int SendXYStageSequence() override;
 
    // UC2PositionListener
    void OnUC2PositionsChanged() override;
@@ -51,6 +58,7 @@ private:
    UC2AxisSettings x_;
    UC2AxisSettings y_;
    bool softLimits_;
+   std::vector<std::pair<long, long>> sequence_;
 
    int CheckLimits(long x, long y);
    int Forward(int ret);

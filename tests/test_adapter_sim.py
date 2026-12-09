@@ -270,6 +270,158 @@ def test_detection():
     assert "openUC2-Laser1" not in installed, "laser 0 has no output pin in the (simulated) firmware"
 
 
+# --- WP6: hard limits, unsupported tasks, objective slider, extra axis ---------------
+
+def test_hard_limit_status():
+    core = make_core(refresh_ms=50)
+    time.sleep(0.4)   # every 4th refresh reads the full status
+    assert core.getProperty("XY", "HardLimitX") == "OK", core.getProperty("XY", "HardLimitX")
+    core.setProperty("SimPort", "HardLimitX", "1")
+    time.sleep(0.4)
+    assert core.getProperty("XY", "HardLimitX") == "Triggered"
+    assert core.getProperty("XY", "HardLimitY") == "OK"
+    assert core.getProperty("Z", "HardLimitZ") == "OK"
+
+
+def test_unsupported_task_fails_fast():
+    core = make_core()
+    core.setProperty("SimPort", "RejectTask", "/ledarr_act")
+    t0 = time.monotonic()
+    expect_error(lambda: core.setShutterOpen("LED", True), "not supported by this firmware")
+    assert time.monotonic() - t0 < 0.5, "must not wait for the answer timeout"
+
+
+def add_device(core, label, name, pre=None):
+    core.loadDevice(label, "openUC2", name)
+    core.setParentLabel(label, "Hub")
+    for k, v in (pre or {}).items():
+        core.setProperty(label, k, v)
+    core.initializeDevice(label)
+
+
+def test_objective_slider():
+    core = make_core()
+    add_device(core, "Obj", "openUC2-ObjectiveSlider", {"NumberOfPositions": "3"})
+    core.setProperty("Obj", "Position-1-Steps", "5000")
+    core.setProperty("Obj", "Position-2-Steps", "-3000")
+    core.setProperty("Obj", "Speed", "20000")
+    core.setState("Obj", 1)
+    assert '"stepperid":0' in last_command(core) and '"position":5000,' in last_command(core), last_command(core)
+    core.waitForDevice("Obj")
+    assert core.getState("Obj") == 1
+    assert core.getStateLabel("Obj") == "Position-2"
+    core.setStateLabel("Obj", "Position-3")
+    core.waitForDevice("Obj")
+    assert core.getState("Obj") == 2
+    core.setProperty("Obj", "Home", "Start")
+    assert '"/home_act"' in last_command(core) and '"direction":-1' in last_command(core), last_command(core)
+    core.waitForDevice("Obj")
+    assert core.getState("Obj") == 0   # homed to 0 = Position-0-Steps
+
+
+def test_extra_axis_stage():
+    core = make_core()
+    add_device(core, "A", "openUC2-Stage", {"StepperId": "0", "StepSizeUm": "1.0"})
+    core.setPosition("A", 25.0)
+    assert '"stepperid":0' in last_command(core) and '"position":25,' in last_command(core), last_command(core)
+    core.waitForDevice("A")
+    assert core.getPosition("A") == 25.0
+    assert not core.isStageSequenceable("A")
+
+
+# --- WP7: stage sequencing (firmware stage scan) --------------------------------------
+
+def wait_sequence_done(core, timeout=5.0):
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        st = core.getProperty("Hub", "SequenceStatus")
+        if st.startswith("stage scan finished"):
+            return st
+        time.sleep(0.05)
+    raise AssertionError("sequence did not finish: " + core.getProperty("Hub", "SequenceStatus"))
+
+
+def test_not_sequenceable_by_default():
+    core = make_core()
+    assert not core.isXYStageSequenceable("XY")
+    assert not core.isStageSequenceable("Z")
+    core.setProperty("Hub", "StageSequencing", "On")
+    assert core.isXYStageSequenceable("XY")
+    assert core.isStageSequenceable("Z")
+    assert core.getXYStageSequenceMaxLength("XY") == 150
+
+
+def test_xy_sequence():
+    core = make_core()
+    core.setProperty("Hub", "StageSequencing", "On")
+    core.setProperty("Hub", "SequenceStartDelayMs", "50")
+    xs = [0.0, 31.25, 62.5, 31.25]
+    ys = [0.0, 0.0, 31.25, 31.25]
+    core.loadXYStageSequence("XY", xs, ys)
+    core.startXYStageSequence("XY")
+    assert core.getProperty("Hub", "SequenceStatus") == "Waiting"
+    st = wait_sequence_done(core)
+    assert "4 frames, complete" in st, st
+    assert core.getProperty("Hub", "SequenceTriggers") == "4"
+    cmd = core.getProperty("SimPort", "LastScan")
+    assert '"coordinates":[{"x":0,"y":0},{"x":100,"y":0},{"x":200,"y":100},{"x":100,"y":100}]' in cmd, cmd
+    assert '"tPre":20' in cmd and '"tPost":20' in cmd and '"illumination":[0,0,0,0,0]' in cmd, cmd
+    core.stopXYStageSequence("XY")
+    time.sleep(0.1)
+    x, y = core.getXYPosition()
+    assert abs(x - 31.25) < STEP_UM and abs(y - 31.25) < STEP_UM
+
+
+def test_xy_and_z_sequences_are_one_scan():
+    core = make_core()
+    core.setProperty("Hub", "StageSequencing", "On")
+    core.setProperty("Hub", "SequenceStartDelayMs", "50")
+    core.loadXYStageSequence("XY", [10.0, 20.0], [0.0, 0.0])
+    core.loadStageSequence("Z", [1.25, 2.5])
+    n = int(core.getProperty("SimPort", "ScanCount"))
+    core.startXYStageSequence("XY")
+    core.startStageSequence("Z")
+    wait_sequence_done(core)
+    assert int(core.getProperty("SimPort", "ScanCount")) == n + 1
+    cmd = core.getProperty("SimPort", "LastScan")
+    assert '{"x":32,"y":0,"z":4},{"x":64,"y":0,"z":8}' in cmd, cmd
+
+
+def test_z_linear_sequence_keeps_xy():
+    core = make_core()
+    core.setXYPosition(100.0, 50.0)
+    core.waitForDevice("XY")
+    core.setProperty("Hub", "StageSequencing", "On")
+    core.setProperty("Hub", "SequenceStartDelayMs", "0")
+    core.setStageLinearSequence("Z", 3.125, 3)
+    core.startStageSequence("Z")
+    st = wait_sequence_done(core)
+    assert "3 frames" in st, st
+    assert '{"x":320,"y":160,"z":0},{"x":320,"y":160,"z":10},{"x":320,"y":160,"z":20}' in core.getProperty("SimPort", "LastScan"), core.getProperty("SimPort", "LastScan")
+
+
+def test_sequence_stop_aborts_scan():
+    core = make_core()
+    core.setProperty("Hub", "StageSequencing", "On")
+    core.setProperty("Hub", "SequenceStartDelayMs", "0")
+    core.setProperty("Hub", "SequenceExposureMs", "500")
+    core.loadXYStageSequence("XY", [0.0, 10.0, 20.0, 30.0], [0.0] * 4)
+    core.startXYStageSequence("XY")
+    time.sleep(0.3)
+    core.stopXYStageSequence("XY")
+    st = wait_sequence_done(core)
+    assert "aborted" in st, st
+
+
+def test_sequence_respects_soft_limits():
+    core = make_core()
+    core.setProperty("Hub", "StageSequencing", "On")
+    core.setProperty("XY", "SoftLimits", "On")
+    core.setProperty("XY", "SoftLimitMaxUmX", "50")
+    core.loadXYStageSequence("XY", [0.0, 100.0], [0.0, 0.0])
+    expect_error(lambda: core.startXYStageSequence("XY"), "outside the soft limits")
+
+
 def test_property_names_and_values():
     core = make_core()
     assert "NEG" in core.getAllowedPropertyValues("XY", "HomeDirectionX")

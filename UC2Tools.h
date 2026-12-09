@@ -20,6 +20,10 @@ struct Stepper {
     long position = 0;
     unsigned long positionUpdates = 0;   // incremented whenever the firmware reports a position
     bool isActivated = false;
+    // hard limit (endstop) state from the full /motor_get status
+    bool hardLimitKnown = false;
+    bool hardLimitEnabled = false;
+    bool hardLimitTriggered = false;
 
     // Motion supervision (see UC2Hub::UpdateMotion)
     bool isMoving = false;
@@ -48,6 +52,16 @@ struct LaserInfo {
 };
 
 /// <summary>
+/// One point of a firmware stage scan (absolute steps; X/Y/Z are firmware steppers 1/2/3)
+/// </summary>
+struct ScanPoint {
+    long x = 0;
+    long y = 0;
+    bool hasZ = false;
+    long z = 0;
+};
+
+/// <summary>
 /// One axis of a /motor_act command
 /// </summary>
 struct MoveSpec {
@@ -73,7 +87,9 @@ enum returnState
     DONE,         // {"qid":N,"state":"done"} (also "error" / "timeout")
     RETURN,       // {"qid":N,"return":1} or {"return":0,"error":"..."}
     EMERGENCY,    // {"emergency":{"active":1,...}}
-    MODULES       // {"modules":{"led":1,"motor":1,...}}
+    MODULES,      // {"modules":{"led":1,"motor":1,...}}
+    STAGESCAN,    // {"stagescan":true,"frames":N,"moveTimeouts":k,"aborted":0|1,"qid":q,"success":0|1}
+    CAM           // {"cam":1,"frame":n} (camera trigger fired during a stage scan)
 };
 
 class UC2Tools {
@@ -87,6 +103,10 @@ public:
     // ---- commands (without qid; UC2Hub tags them) ----
     static std::string cmdFirmWareInfo();
     static std::string cmdGetPos();
+    static std::string cmdGetStatus();   // full /motor_get (positions, running, hard limits)
+    /// Coordinate stage scan: move to each point, tPre ms -> trigger (tTrig ms) -> tPost ms
+    static std::string cmdStageScan(const std::vector<ScanPoint>& points, int tPre, int tPost, int tTrig, int speed, int acceleration);
+    static std::string cmdStopStageScan();
     static std::string cmdMove(const std::vector<MoveSpec>& moves);
     static std::string cmdStopMotor(int stepperId);
     static std::string cmdSetPosition(const std::vector<std::pair<int, long>>& positions);
@@ -124,6 +144,13 @@ public:
     const std::string& GetLastDoneState() const { return lastDoneState_; }
     int GetLastReturn() const { return lastReturn_; }
     bool IsEmergencyActive() const { return emergency_; }
+    int GetLastSuccess() const { return lastSuccess_; }
+    // stage scan
+    bool IsScanRunning() const { return scanRunning_; }
+    void SetScanRunning(bool running) { scanRunning_ = running; if (running) { camFrames_ = 0; scanFrames_ = -1; scanSuccess_ = -1; } }
+    int GetCamFrames() const { return camFrames_; }
+    int GetScanFrames() const { return scanFrames_; }
+    int GetScanSuccess() const { return scanSuccess_; }
     const std::string& GetFirmwareName() const { return fwName_; }
     const std::string& GetFirmwareVersion() const { return fwVersion_; }
     /// -1: firmware did not report the module list, 0: not present, 1: present
@@ -136,6 +163,11 @@ private:
 
     int lastQid_;
     int lastReturn_;
+    int lastSuccess_ = 0;
+    bool scanRunning_ = false;
+    int camFrames_ = 0;
+    int scanFrames_ = -1;
+    int scanSuccess_ = -1;
     std::string lastError_;
     std::string lastDoneState_;
     bool emergency_;

@@ -2,7 +2,9 @@
 
 Safe by design: no homing, lasers and LEDs are never switched on, and every move is a small
 move (default 100 steps = 31 um) that returns to its start position. SetOrigin is tested by
-zeroing the X/Y counters and writing the old values back.
+zeroing the X/Y counters and writing the old values back. Stage sequencing runs a firmware stage
+scan through 3 points (start, +STEPS, start) with all lights off; the objective slider moves the A axis
+by STEPS and back.
 
     set UC2_ADAPTER_DIR=C:\\path\\to\\build\\Release\\x64     (contains mmgr_dal_openUC2.dll)
     set MM_DIR=C:\\Program Files\\Micro-Manager-2.0           (contains mmgr_dal_SerialManager.dll)
@@ -129,6 +131,66 @@ def main():
     time.sleep(1.2)                  # the hub's background refresh (PositionRefreshMs) picks up the new counters
     xr, yr = core.getXYPosition()
     check(abs(xr - x0) < STEP_UM and abs(yr - y0) < STEP_UM, f"XY counters restored: {xr}, {yr}")
+
+    print("Hard limit state:", core.getProperty("XY", "HardLimitX"), core.getProperty("XY", "HardLimitY"),
+          core.getProperty("Z", "HardLimitZ"))
+
+    print("XY stage sequence (firmware stage scan, 3 points, back at start)")
+    core.setProperty("Hub", "StageSequencing", "On")
+    core.setProperty("Hub", "SequenceSettleMs", "10")
+    core.setProperty("Hub", "SequenceExposureMs", "10")
+    core.setProperty("Hub", "SequenceStartDelayMs", "50")
+    core.loadXYStageSequence("XY", [x0, x0 + d, x0], [y0, y0, y0])
+    t0 = time.monotonic()
+    core.startXYStageSequence("XY")
+    status = ""
+    while time.monotonic() - t0 < 10:
+        status = core.getProperty("Hub", "SequenceStatus")
+        if status.startswith("stage scan finished"):
+            break
+        time.sleep(0.05)
+    print(f"  {status} after {time.monotonic() - t0:.2f} s, triggers: {core.getProperty('Hub', 'SequenceTriggers')}")
+    check(status == "stage scan finished: 3 frames, complete", "stage scan completed with 3 frames")
+    check(core.getProperty("Hub", "SequenceTriggers") == "3", "3 camera trigger notifications")
+    core.stopXYStageSequence("XY")
+    time.sleep(0.3)
+    xs, ys = core.getXYPosition()
+    check(abs(xs - x0) < STEP_UM and abs(ys - y0) < STEP_UM, f"XY back at start after the scan: {xs}, {ys}")
+
+    print("Z linear sequence (2 slices), then back")
+    core.setStageLinearSequence("Z", d, 2)
+    t0 = time.monotonic()
+    core.startStageSequence("Z")
+    while time.monotonic() - t0 < 10:
+        status = core.getProperty("Hub", "SequenceStatus")
+        if status.startswith("stage scan finished") and core.getProperty("Hub", "SequenceTriggers") == "2":
+            break
+        time.sleep(0.05)
+    check(status == "stage scan finished: 2 frames, complete", f"Z scan: {status}")
+    time.sleep(0.3)
+    check(abs(core.getPosition() - (z0 + d)) < STEP_UM, f"Z at last slice: {core.getPosition()}")
+    core.setPosition(z0)
+    core.waitForDevice("Z")
+    check(abs(core.getPosition() - z0) < STEP_UM, f"Z back at {core.getPosition()}")
+    core.setProperty("Hub", "StageSequencing", "Off")
+
+    print("Objective slider on the A axis (+STEPS and back)")
+    core.loadDevice("Obj", "openUC2", "openUC2-ObjectiveSlider")
+    core.setParentLabel("Obj", "Hub")
+    core.initializeDevice("Obj")
+    core.loadDevice("A", "openUC2", "openUC2-Stage")
+    core.setParentLabel("A", "Hub")
+    core.setProperty("A", "StepSizeUm", "1")
+    core.initializeDevice("A")
+    a0 = int(round(core.getPosition("A")))
+    core.setProperty("Obj", "Position-0-Steps", str(a0))
+    core.setProperty("Obj", "Position-1-Steps", str(a0 + STEPS))
+    core.setState("Obj", 1)
+    timed("wait", lambda: core.waitForDevice("Obj"))
+    check(round(core.getPosition("A")) == a0 + STEPS and core.getState("Obj") == 1, f"A at {core.getPosition('A')} (state {core.getState('Obj')})")
+    core.setState("Obj", 0)
+    timed("wait", lambda: core.waitForDevice("Obj"))
+    check(round(core.getPosition("A")) == a0 and core.getState("Obj") == 0, f"A back at {core.getPosition('A')}")
 
     print("Laser 2 (info, power 0 and close only; never switched on)")
     print("  pin:", core.getProperty("L2", "FirmwarePin"), " max:", core.getProperty("L2", "MaxValue"))

@@ -6,6 +6,8 @@
 #include <string>
 #include "UC2Hub.h"
 #include "UC2PropertyHelpers.h"
+#include "UC2Defaults.h"
+#include <vector>
 
 
 //////////////////////////////////////////////////
@@ -17,7 +19,8 @@
 class ZStage : public CStageBase<ZStage>, public UC2PositionListener
 {
 public:
-   ZStage();
+   /// name: device name; defaultStepper: firmware stepper id; sfx: property suffix ("Z" or "")
+   ZStage(const char* name = g_ZStageName, int defaultStepper = UC2Defaults::ZAxID, const char* sfx = "Z");
    ~ZStage();
 
    // MMDevice API
@@ -38,6 +41,14 @@ public:
    int GetLimits(double& min, double& max) override;
    int SetOrigin() override;
    int IsStageSequenceable(bool& isSequenceable) const override;
+   int IsStageLinearSequenceable(bool& isSequenceable) const override;
+   int GetStageSequenceMaxLength(long& nrEvents) const override;
+   int StartStageSequence() override;
+   int StopStageSequence() override;
+   int ClearStageSequence() override;
+   int AddToStageSequence(double position) override;
+   int SendStageSequence() override;
+   int SetStageLinearSequence(double dZ_um, long nSlices) override;
    bool IsContinuousFocusDrive() const override;
 
    // UC2PositionListener
@@ -48,7 +59,11 @@ private:
    UC2Hub* hub_;
    UC2AxisSettings z_;
    bool softLimits_;
-   double originUm_;   // adapter (software) origin: reported position = steps * stepUm - originUm_
+   double originUm_;
+   std::string name_;
+   std::string sfx_;
+   std::vector<long> sequence_;
+   bool CanSequence() const;   // adapter (software) origin: reported position = steps * stepUm - originUm_
 
    int MoveTo(long steps);
    int Forward(int ret);

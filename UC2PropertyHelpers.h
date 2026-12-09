@@ -179,6 +179,18 @@ namespace UC2Props {
       dev->AddAllowedValue(name.c_str(), "NEG");
    }
 
+   /// Read-only HardLimit<sfx>: "OK", "Triggered", "Disabled" or "Unknown" (hub = UC2Hub)
+   template <class Dev, class Hub>
+   void CreateHardLimitProperty(Dev* dev, Hub* hub, UC2AxisSettings& a, const std::string& sfx)
+   {
+      const std::string name = "HardLimit" + sfx;
+      dev->CreateProperty(name.c_str(), "Unknown", MM::String, true,
+         new MM::ActionLambda([hub, &a](MM::PropertyBase* p, MM::ActionType e) {
+            if (e == MM::BeforeGet) p->Set(hub->GetHardLimitState(a.stepperId).c_str());
+            return DEVICE_OK;
+         }));
+   }
+
    template <class Dev>
    void CreateOnOffProperty(Dev* dev, const char* name, bool& value)
    {

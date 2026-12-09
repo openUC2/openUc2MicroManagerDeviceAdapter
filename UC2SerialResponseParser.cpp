@@ -46,8 +46,9 @@ std::string UC2SerialResponseParser::getFirstReady() {
 
 void UC2SerialResponseParser::clear()
 {
-    buffer_ = "";
-    while (!readyMessages_.empty()) getFirstReady();
+    std::lock_guard<std::mutex> lock(mutex_);
+    buffer_.clear();
+    std::queue<std::string>().swap(readyMessages_);
 }
 
 std::string UC2SerialResponseParser::removeControlChars(const std::string& str) {

@@ -4,7 +4,7 @@
 #include "DeviceBase.h"
 #include "openUC2.h"
 #include <string>
-#include "UC2DEFAULTS.h"
+#include "UC2Defaults.h"
 
 
 //////////////////////////////////////////////////
@@ -56,8 +56,6 @@ public:
    int OnHomeDirectionY(MM::PropertyBase* pProp, MM::ActionType eAct);
    int OnHomeTimeoutY(MM::PropertyBase* pProp, MM::ActionType eAct);
 
-
-   int OnSetOriginHere(MM::PropertyBase* pProp, MM::ActionType eAct);
 
 private:
    bool     initialized_;

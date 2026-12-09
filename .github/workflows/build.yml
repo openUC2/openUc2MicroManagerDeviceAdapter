@@ -1,0 +1,65 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mmcad_ref:
+        description: "micro-manager/mmCoreAndDevices branch, tag or commit to build against"
+        default: "main"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      MMCAD_REF: ${{ github.event.inputs.mmcad_ref || 'main' }}
+    steps:
+      - name: Check out the adapter
+        uses: actions/checkout@v4
+        with:
+          path: adapter
+
+      - name: Check out mmCoreAndDevices
+        uses: actions/checkout@v4
+        with:
+          repository: micro-manager/mmCoreAndDevices
+          ref: ${{ env.MMCAD_REF }}
+          path: mmCoreAndDevices
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Build adapter and firmware simulator
+        shell: pwsh
+        run: |
+          $mm = "$env:GITHUB_WORKSPACE\mmCoreAndDevices"
+          $out = "$env:GITHUB_WORKSPACE\out\"
+          foreach ($proj in "adapter\openUC2.vcxproj", "adapter\tests\UC2FirmwareSim\UC2FirmwareSim.vcxproj") {
+            msbuild $proj /m /nologo /v:minimal /p:Configuration=Release /p:Platform=x64 `
+              /p:MMCoreAndDevicesDir=$mm /p:SolutionDir=$out
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run simulator tests
+        shell: pwsh
+        run: |
+          python -m pip install --quiet pymmcore
+          $header = Get-Content mmCoreAndDevices\MMDevice\MMDevice.h | Select-String '#define DEVICE_INTERFACE_VERSION (\d+)'
+          $built = [int]$header.Matches[0].Groups[1].Value
+          $core = [int](python -c "import pymmcore,re; print(re.search(r'(\d+)', pymmcore.CMMCore().getAPIVersionInfo()).group(1))")
+          if ($built -ne $core) {
+            Write-Output "::warning::DLL built for device interface $built, but pymmcore uses $core - skipping the simulator tests"
+            exit 0
+          }
+          $env:UC2_ADAPTER_DIR = "$env:GITHUB_WORKSPACE\out\build\Release\x64"
+          python adapter\tests\test_adapter_sim.py
+
+      - name: Upload the adapter DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: mmgr_dal_openUC2-x64
+          path: out/build/Release/x64/mmgr_dal_openUC2.dll

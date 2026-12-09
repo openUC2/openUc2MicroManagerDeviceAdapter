@@ -2,17 +2,16 @@
 #include "Laser.h"
 #include "UC2Hub.h"
 #include <sstream>
-#include "UC2DEFAULTS.h"
+#include "UC2Defaults.h"
 
 UC2Laser::UC2Laser(int laserId) :
    initialized_(false),
    hub_(nullptr),
    open_(false),
-   id_(laserId),
-   power_(0)
-
+   power_(0),
+   id_(laserId)
 {
-   // constructor
+   SetErrorText(ERR_UC2_NO_HUB, "openUC2 hub not found: load openUC2-Hub and make it the parent of this device");
 }
 
 UC2Laser::~UC2Laser()
@@ -37,12 +36,8 @@ int UC2Laser::Initialize()
 
    hub_ = dynamic_cast<UC2Hub*>(GetParentHub());
    if (!hub_)
-      return ERR_NO_PORT_SET;
+      return ERR_UC2_NO_HUB;
 
-   if (initialized_)
-       return DEVICE_OK;
-   
-   
 
    CreateProperty("UC2LaserPower", "0", MM::Integer, false, new CPropertyAction(this, &UC2Laser::OnPower));
    SetPropertyLimits("UC2LaserPower", UC2Defaults::minLaserPower, UC2Defaults::maxLaserPower);
@@ -73,7 +68,9 @@ int UC2Laser::SetOpen(bool open)
        hub_->GetUC2Tools().cmdSetLaser(id_, power_, cmd);
    }
    else hub_->GetUC2Tools().cmdSetLaser(id_, 0, cmd);
-   hub_->SendJsonCommand(cmd);
+   int ret = hub_->SendJsonCommand(cmd);
+   if (ret != DEVICE_OK)
+      return ret;
    open_ = open;
    return DEVICE_OK;
 }
@@ -100,10 +97,10 @@ int UC2Laser::OnPower(MM::PropertyBase* pProp, MM::ActionType eAct)
         pProp->Get(val);
         power_ = static_cast<int>(val);
         std::string cmd;
-        if (open_)
+        if (open_ && initialized_)
         {
             hub_->GetUC2Tools().cmdSetLaser(id_, power_, cmd);
-            hub_->SendJsonCommand(cmd);
+            return hub_->SendJsonCommand(cmd);
         }
 
     }

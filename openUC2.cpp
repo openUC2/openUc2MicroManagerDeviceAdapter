@@ -5,7 +5,7 @@
 #include "Laser.h"
 #include "ModuleInterface.h"
 #include <cstring>
-#include "UC2DEFAULTS.h"
+#include "UC2Defaults.h"
 
 // Module API: registers devices for Micro-Manager
 

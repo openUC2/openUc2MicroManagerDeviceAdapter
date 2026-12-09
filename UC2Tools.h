@@ -1,5 +1,7 @@
 #pragma once
 #include <string>
+#include <vector>
+#include <chrono>
 
 
 //////////////////////////////////////////////////
@@ -17,9 +19,9 @@ struct Stepper {
     int trigOff = 0;
     int trigPer = -1;
     int trigPin = -1;
-    
-    bool isDualAxisZ = false;  
-    bool isActivated = false;  
+
+    bool isDualAxisZ = false;
+    bool isActivated = false;
     const int isAccel;
     const int maxSpeed;
     const int minSpeed;
@@ -30,14 +32,23 @@ struct Stepper {
     const int homingSpeed;
     const int homingEndStopPolarity;
     const double stepSizeUM;
-    // This stuff is from the UC2 Rest API but currently not working, so wie keep it but comment it out
-    //bool isDone = false;  // is Set based on what is read from Rest API
-    //bool isStop = false;  // is Set based on what is read from Rest API
 
-
-    // these are specific flags for the MM control (and the constructor)
+    // these are specific flags for the MM control
     bool isEndSwitchTriggered = false;
     bool isMoving = false;
+
+    // Motion supervision (see UC2Hub::UpdateMotion)
+    bool hasTarget = false;          // false while homing / moving forever
+    long target = 0;
+    double expectedMs = 0;           // expected duration of the current move
+    double hardTimeoutMs = 0;        // move is given up after this time
+    std::chrono::steady_clock::time_point moveStart{};
+    std::chrono::steady_clock::time_point lastPoll{};
+    long lastPolledPos = 0;
+    unsigned long positionUpdates = 0;    // incremented whenever the firmware reports a position
+    unsigned long lastPolledUpdates = 0;
+    int stableCount = 0;
+
     Stepper(int id, int isAcc, int maxSpeed, int minSpeed, long maxPos, long minPos, int homingDirection, int homingTimeOut, int homingSpeed, int homingEndStopPol, double stepSizeUm) :stepperid(id),
         isAccel(isAcc),
         maxSpeed(maxSpeed),
@@ -49,7 +60,6 @@ struct Stepper {
         homingSpeed(homingSpeed),
         homingEndStopPolarity(homingEndStopPol),
         stepSizeUM(stepSizeUm)
-    
     {}
 };
 
@@ -59,7 +69,7 @@ struct Stepper {
 struct Laser {
     const int laserid = 0;
     int Val = 0;
-    int Pin = 0; 
+    int Pin = 0;
     Laser(int id) :laserid(id)
     {}
 };
@@ -83,102 +93,86 @@ enum returnState
 
 class UC2Tools {
 public:
+    static constexpr int NumSteppers = 4;
+
     UC2Tools();
     /// <summary>
     /// Command for homing one axis
     /// </summary>
-    /// <param name="stepperId"></param>
-    /// <param name="timeOut"></param>
-    /// <param name="speed"></param>
-    /// <param name="direction"></param>
-    /// <param name="endstoppolarity"></param>
-    /// <returns></returns>
+    /// <param name="direction">>= 0: positive, < 0: negative</param>
+    /// <param name="polarity">>= 1: endstop polarity 1, otherwise 0</param>
+    /// <returns>0, ERR_SPEED_TOO_LARGE or ERR_SPEED_TOO_SMALL</returns>
     int cmdHome(int stepperId, int timeOut, int speed, int direction, int polarity, std::string& cmd) const;
 
     /// <summary>
     /// Command for setting a laser
     /// </summary>
     /// <param name="laserId">Id </param>
-    /// <param name="value">should be between >=0 and <1024. If == 0 -> laser is off</param>
-    /// <returns></returns>
+    /// <param name="value">should be between >=0 and <=1024. If == 0 -> laser is off</param>
     int cmdSetLaser(int laserId, int value, std::string& cmd) const;
 
     /// <summary>
-    /// Stops motoer
+    /// Stops motor
     /// </summary>
-    /// <param name="stepperId"></param>
-    /// <returns></returns>
     int cmdStopMotor(int stepperId, std::string& cmd) const;
 
     /// <summary>
-    /// Move motor relative 
+    /// Move motor relative
     /// </summary>
-    /// <param name="stepperId"></param>
-    /// <param name="position"></param>
-    /// <param name="speed"></param>
     /// <returns>0 or ERR_SPEED_TOO_LARGE or ERR_SPEED_TOO_SMALL or ERR_GOAL_POSITION_OUT_OF_BOUNDS</returns>
-    int cmdMoveMotorRel(int stepperId, long position, int speed, std::string& cmd);
+    int cmdMoveMotorRel(int stepperId, long distance, int speed, std::string& cmd) const;
 
     /// <summary>
     /// Move motor absolute
     /// </summary>
-    /// <param name="stepperId"></param>
-    /// <param name="position"></param>
-    /// <param name="speed"></param>
     /// <returns>0 or ERR_SPEED_TOO_LARGE or ERR_SPEED_TOO_SMALL or ERR_GOAL_POSITION_OUT_OF_BOUNDS</returns>
-    int cmdMoveMotorAbs(int stepperId, long position, int speed, std::string& cmd);
+    int cmdMoveMotorAbs(int stepperId, long position, int speed, std::string& cmd) const;
 
     /// <summary>
     /// Get command for getting all stepper positions
     /// </summary>
-    /// <param name="stepperId"></param>
-    /// <returns></returns>
     int cmdGetPos(std::string& cmd) const;
 
     /// <summary>
     ///  command for all motor informaiton
     /// </summary>
-    /// <returns></returns>
     int cmdMotorInfo(std::string& cmd) const;
 
     /// <summary>
     ///  command for Firmware information -> returns state
     /// </summary>
-    /// <returns></returns>
     int cmdFirmWareInfo(std::string& cmd) const;
 
     /// <summary>
     /// Moves forever neg
     /// </summary>
-    /// <param name="stepperId"></param>
-    /// <param name="speed"></param>
-    /// <param name="cmd"></param>
     /// <returns>0 or ERR_SPEED_TOO_LARGE</returns>
-    int cmdMoveMotorInfNeg(int stepperId, int speed, std::string& cmd);
+    int cmdMoveMotorInfNeg(int stepperId, int speed, std::string& cmd) const;
 
     /// <summary>
     /// Moves forever pos
     /// </summary>
-    /// <param name="stepperId"></param>
-    /// <param name="speed"></param>
-    /// <param name="cmd"></param>
     /// <returns>0 or ERR_SPEED_TOO_LARGE</returns>
-    int cmdMoveMotorInfPos(int stepperId, int speed, std::string& cmd);
+    int cmdMoveMotorInfPos(int stepperId, int speed, std::string& cmd) const;
 
     /// <summary>
-    /// analyzses the json string and returns the type of UC2 JSon Response. Creates state Struct, Laser Vector, Motor Vector for respective home typye, sets isSuccessFlag in case of MESSAGE_SUCCESS
+    /// analyzses the json string and returns the type of UC2 JSon Response. Updates state, lasers and steppers.
+    /// Never throws.
     /// </summary>
-    /// <param name="JsonString"></param>
-    /// <returns></returns>
     returnState parseJSon(const std::string& JsonString);
 
     static std::string returnStateToString(returnState state);
 
+    static bool IsValidStepper(int idx) { return idx >= 0 && idx < NumSteppers; }
+
     // Getter/Setter
     const Stepper& GetStepper(int idx) const { return steppers_[idx]; }
+    Stepper& GetStepperMutable(int idx) { return steppers_[idx]; }
     const Laser& GetLaser(int idx) const { return lasers_[idx]; }
-    const long GetPos(int idx) const { return steppers_[idx].position; }
-    const bool IsSuccess() { return isSuccess_; }
+    long GetPos(int idx) const { return steppers_[idx].position; }
+    bool IsSuccess() const { return isSuccess_; }
+    const std::string& GetFirmwareName() const { return fwName_; }
+    const std::string& GetFirmwareVersion() const { return fwVersion_; }
 
 private:
     std::vector<Stepper> steppers_;
@@ -187,33 +181,36 @@ private:
     static Stepper stepperFactory(int id);
 
     bool isSuccess_;
-    std::string json_;
-    bool extractStringValue(const std::string& text, const std::string& key, std::string& value);
-    bool extractIntValue(const std::string& text, const std::string& key, int& value);
-    bool extractLongValue(const std::string& text, const std::string& key, long& value);
-    bool extractFirstKey(const std::string& text, std::string& key);
-    bool extractElementList(const std::string& text, std::vector<std::string>& elements);
+    std::string fwName_;
+    std::string fwVersion_;
+
+    int checkSpeed(int stepperId, int speed, const char* what, std::string& err) const;
+    int checkTarget(int stepperId, long target, std::string& err) const;
+
+    static bool extractStringValue(const std::string& text, const std::string& key, std::string& value);
+    static bool extractIntValue(const std::string& text, const std::string& key, int& value);
+    static bool extractLongValue(const std::string& text, const std::string& key, long& value);
+    static bool extractFirstKey(const std::string& text, std::string& key);
+    static bool extractElementList(const std::string& text, std::vector<std::string>& elements);
+
     /// <summary>
     /// returns true if updated
     /// </summary>
-    /// <param name="jsonString"></param>
-    /// <returns></returns>
     bool updateStepper(const std::string& jsonString);
 
     /// <summary>
+    /// handles {"home":{"steppers":{"axis":2,"pos":0,"isDone":1}}}; returns true if a stepper was updated
+    /// </summary>
+    bool updateHome(const std::string& jsonString);
+
+    /// <summary>
     /// returns true if updated
     /// </summary>
-    /// <param name="jsonString"></param>
-    /// <returns></returns>
     bool updateLaser(const std::string& jsonString);
 
     /// <summary>
-    /// returns true if state is valid (according to what was set in defaults
+    /// Reads the firmware identification. Returns FIRMWARE_VALID / FIRMWARE_INVALID,
+    /// or UNKNOWN if the "state" message carries no identification (e.g. {"state":"done"}).
     /// </summary>
-    /// <param name="jsonString"></param>
-    /// <returns></returns>
-    bool updateState(const std::string& jsonString);
-    
-    void setMoving(int id) { steppers_[id].isMoving = true; };
-
+    returnState updateState(const std::string& jsonString);
 };

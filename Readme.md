@@ -151,6 +151,16 @@ complete (every source listed in `Makefile.am`, `openUC2.vcxproj` and its filter
 the file names exactly, project GUID unchanged, adapter registered in the autotools and Visual Studio builds).
 Tests, example configurations and CI files stay here.
 
+**With the GitHub Action (usual way):** on GitHub, open Actions -> *copy to mmCoreAndDevices* -> *Run workflow*.
+The workflow brings the fork's `main` up to date with upstream, copies the adapter of the chosen commit with the
+script, compiles it with gcc and force-pushes one commit to the branch `openuc2-adapter-update` of
+`openUC2/mmCoreAndDevices`. The run summary links to the pull request against `micro-manager/mmCoreAndDevices`;
+an open pull request from that branch is updated by the next run. The branch is rewritten on every run, so make
+changes here, not on that branch. The workflow needs the repository secret `MMCAD_FORK_TOKEN`: a fine-grained
+personal access token for `openUC2/mmCoreAndDevices` with *Contents* and *Workflows* read and write.
+
+**By hand:**
+
 ```powershell
 git clone https://github.com/openUC2/mmCoreAndDevices; cd mmCoreAndDevices
 ```
@@ -178,7 +188,7 @@ status with hard limits, coordinate stage scans with trigger notifications) and 
 `DropIsDone`, `LegacyFirmware`, `FirmwareName`, `Emergency`, `ExternalMoveX`, `HardLimitX`, `RejectTask`).
 `tests/test_adapter_sim.py` loads it together with the adapter in [pymmcore](https://pypi.org/project/pymmcore/)
 and checks initialisation, detection, moves, origin, soft limits, homing, e-stop, position refresh, hard limits,
-unsupported tasks, lasers, the LED matrix, the objective slider, the extra axis and stage sequencing (32 tests):
+unsupported tasks, lasers, the LED matrix, the objective slider, the extra axis and stage sequencing (33 tests):
 
 ```powershell
 msbuild tests\UC2FirmwareSim\UC2FirmwareSim.vcxproj /p:Configuration=Release /p:Platform=x64 /p:MMCoreAndDevicesDir=C:\path\to\mmCoreAndDevices /p:SolutionDir=C:\path\to\output\

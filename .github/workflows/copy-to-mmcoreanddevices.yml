@@ -1,0 +1,166 @@
+name: copy to mmCoreAndDevices
+
+# Copies this adapter into DeviceAdapters/OpenUC2 of the openUC2 fork of
+# micro-manager/mmCoreAndDevices. The result is one commit on a branch made
+# from upstream main (default: openuc2-adapter-update), from which a pull
+# request to micro-manager/mmCoreAndDevices can be opened.
+#
+# Run it by hand: Actions -> "copy to mmCoreAndDevices" -> Run workflow.
+# The branch is made anew on every run and force-pushed, so an open pull
+# request from it is updated. Make changes here, not on that branch.
+#
+# Needs the repository secret MMCAD_FORK_TOKEN: a fine-grained personal
+# access token for the repository openUC2/mmCoreAndDevices with the
+# permissions "Contents: read and write" and "Workflows: read and write"
+# (bringing the fork's main up to date also brings upstream's own workflow
+# files, which GitHub only allows with the Workflows permission).
+#
+# Pushes and pull requests that change this file or the copy script run
+# everything except the push (dry run), without the secret.
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch in openUC2/mmCoreAndDevices to write
+        default: openuc2-adapter-update
+      message:
+        description: "First line of the commit message (empty: 'openUC2: update device adapter')"
+        default: ""
+      dry_run:
+        description: Make the commit but don't push it
+        type: boolean
+        default: false
+  push:
+    paths:
+      - .github/workflows/copy-to-mmcoreanddevices.yml
+      - tools/sync_to_mmcoreanddevices.py
+  pull_request:
+    paths:
+      - .github/workflows/copy-to-mmcoreanddevices.yml
+      - tools/sync_to_mmcoreanddevices.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: copy-to-mmcoreanddevices-${{ github.event_name == 'workflow_dispatch' }}
+
+env:
+  FORK: openUC2/mmCoreAndDevices
+  UPSTREAM: micro-manager/mmCoreAndDevices
+  BRANCH: ${{ inputs.branch || 'openuc2-adapter-update' }}
+  MESSAGE: ${{ inputs.message }}
+  DRY_RUN: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run }}
+
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the adapter
+        uses: actions/checkout@v4
+        with:
+          path: adapter
+
+      - name: Check that the token is there
+        if: env.DRY_RUN != 'true'
+        env:
+          TOKEN: ${{ secrets.MMCAD_FORK_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::The secret MMCAD_FORK_TOKEN is missing (see the comment at the top of this workflow)"
+            exit 1
+          fi
+
+      - name: Bring the fork's main up to date with upstream main
+        if: env.DRY_RUN != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.MMCAD_FORK_TOKEN }}
+        run: gh api -X POST "repos/$FORK/merge-upstream" -f branch=main
+
+      - name: Check out main (the fork's; upstream's in a dry run)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.DRY_RUN == 'true' && env.UPSTREAM || env.FORK }}
+          ref: main
+          path: mmCoreAndDevices
+          token: ${{ env.DRY_RUN == 'true' && github.token || secrets.MMCAD_FORK_TOKEN }}
+
+      - name: Check that main is the same as upstream main
+        working-directory: mmCoreAndDevices
+        run: |
+          upstream=$(git ls-remote "https://github.com/$UPSTREAM" refs/heads/main | cut -f1)
+          here=$(git rev-parse HEAD)
+          echo "upstream main: $upstream"
+          echo "checked out:   $here"
+          if [ "$upstream" != "$here" ]; then
+            echo "::error::$FORK main ($here) is not upstream main ($upstream). Either upstream changed during this run (run it again) or the fork's main has commits of its own."
+            exit 1
+          fi
+
+      - name: Make the branch and copy the adapter into DeviceAdapters/OpenUC2
+        working-directory: mmCoreAndDevices
+        run: |
+          git switch -c "$BRANCH"
+          python3 ../adapter/tools/sync_to_mmcoreanddevices.py . --stage
+
+      - name: Compile with gcc
+        working-directory: mmCoreAndDevices/DeviceAdapters/OpenUC2
+        run: |
+          for f in *.cpp; do
+            g++ -std=c++17 -Wall -Wextra -Wno-unused-parameter -fPIC -I../../MMDevice -c "$f" -o "/tmp/${f%.cpp}.o" || exit 1
+          done
+          echo "all sources compile"
+
+      - name: Commit
+        id: commit
+        working-directory: mmCoreAndDevices
+        env:
+          ADAPTER_SHA: ${{ github.sha }}
+        run: |
+          if git diff --cached --quiet; then
+            echo "upstream main already has this version of the adapter"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "${MESSAGE:-openUC2: update device adapter}" \
+            -m "Copied from openUC2/openUc2MicroManagerDeviceAdapter@$ADAPTER_SHA with tools/sync_to_mmcoreanddevices.py."
+          git show --stat --format='%H%n%s%n%n%b' HEAD
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Push the branch to the fork
+        id: push
+        if: steps.commit.outputs.changed == 'true' && env.DRY_RUN != 'true'
+        working-directory: mmCoreAndDevices
+        run: |
+          # Leave the branch alone if it already holds the same files on the same main.
+          if git fetch -q --depth=2 origin "refs/heads/$BRANCH" 2>/dev/null \
+             && [ "$(git rev-parse FETCH_HEAD^{tree})" = "$(git rev-parse HEAD^{tree})" ] \
+             && [ "$(git rev-parse FETCH_HEAD^)" = "$(git rev-parse HEAD^)" ]; then
+            echo "$FORK $BRANCH already has these files on this main, nothing to push"
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git push --force origin "HEAD:refs/heads/$BRANCH"
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "Dry run: the commit was made from upstream main but not pushed."
+            elif [ "${{ steps.commit.outputs.changed }}" = "false" ]; then
+              echo "Upstream main already has this version of the adapter, nothing pushed."
+            elif [ "${{ steps.push.outputs.pushed }}" = "true" ]; then
+              echo "Pushed to [$FORK $BRANCH](https://github.com/$FORK/tree/$BRANCH)."
+            elif [ "${{ steps.push.outputs.pushed }}" = "false" ]; then
+              echo "[$FORK $BRANCH](https://github.com/$FORK/tree/$BRANCH) already had these files, nothing pushed."
+            fi
+            if [ "$DRY_RUN" != "true" ] && [ "${{ steps.commit.outputs.changed }}" = "true" ]; then
+              echo
+              echo "Open or check the pull request to upstream: https://github.com/$UPSTREAM/compare/main...openUC2:mmCoreAndDevices:$BRANCH?expand=1"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

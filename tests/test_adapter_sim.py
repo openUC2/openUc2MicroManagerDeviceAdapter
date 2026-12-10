@@ -458,6 +458,19 @@ def test_laser_info_and_percent():
     assert core.getProperty("SimPort", "LaserValues") == "0,0,0,0"
 
 
+def test_old_shutter_name_still_loads():
+    # configurations made with the first adapter version (2025) use "openUC2-LED-Laser"
+    core = make_core()
+    add_device(core, "Old", "openUC2-LED-Laser")
+    assert core.getDeviceName("Old") == "openUC2-LED-Laser"
+    assert core.getProperty("Old", "LaserId") == "1"
+    core.setProperty("Old", "UC2LaserPower", "100")
+    core.setShutterOpen("Old", True)
+    assert core.getProperty("SimPort", "LaserValues") == "0,100,0,0"
+    core.setShutterOpen("Old", False)
+    assert core.getProperty("SimPort", "LaserValues") == "0,0,0,0"
+
+
 def test_led_matrix():
     core = make_core()
     core.setProperty("LED", "Pattern", "Left")

@@ -24,6 +24,7 @@ MODULE_API void InitializeModuleData()
    RegisterDevice(g_LEDMatrixName, MM::ShutterDevice, "openUC2 LED matrix");
    RegisterDevice(g_AxisStageName, MM::StageDevice, "openUC2 single axis (A axis by default; extra axes, rotators)");
    RegisterDevice(g_ObjectiveSliderName, MM::StateDevice, "openUC2 objective slider on one stepper");
+   RegisterDevice(g_LegacyShutterName, MM::ShutterDevice, "Old name of openUC2-Laser2 (laser id 1), for old configurations");
 }
 
 MODULE_API MM::Device* CreateDevice(const char* deviceName)
@@ -52,6 +53,8 @@ MODULE_API MM::Device* CreateDevice(const char* deviceName)
        return new ZStage(g_AxisStageName, 0, "");
    else if (strcmp(deviceName, g_ObjectiveSliderName) == 0)
        return new UC2ObjectiveSlider();
+   else if (strcmp(deviceName, g_LegacyShutterName) == 0)
+       return new UC2Laser(2, g_LegacyShutterName);
 
    return 0;
 }

@@ -63,3 +63,32 @@ jobs:
         with:
           name: mmgr_dal_openUC2-x64
           path: out/build/Release/x64/mmgr_dal_openUC2.dll
+
+  linux:
+    # upstream also builds the adapter on Linux/macOS (autotools, gcc/clang, C++17)
+    runs-on: ubuntu-latest
+    env:
+      MMCAD_REF: ${{ github.event.inputs.mmcad_ref || 'main' }}
+    steps:
+      - name: Check out the adapter
+        uses: actions/checkout@v4
+        with:
+          path: adapter
+
+      - name: Check out mmCoreAndDevices
+        uses: actions/checkout@v4
+        with:
+          repository: micro-manager/mmCoreAndDevices
+          ref: ${{ env.MMCAD_REF }}
+          path: mmCoreAndDevices
+
+      - name: Check file lists and copy into DeviceAdapters/OpenUC2
+        run: python3 adapter/tools/sync_to_mmcoreanddevices.py mmCoreAndDevices
+
+      - name: Compile with gcc
+        working-directory: mmCoreAndDevices/DeviceAdapters/OpenUC2
+        run: |
+          for f in *.cpp; do
+            g++ -std=c++17 -Wall -Wextra -Wno-unused-parameter -fPIC -I../../MMDevice -c "$f" -o "/tmp/${f%.cpp}.o" || exit 1
+          done
+          echo "all sources compile"

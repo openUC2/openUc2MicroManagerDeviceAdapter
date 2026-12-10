@@ -6,13 +6,14 @@
 #include "UC2Defaults.h"
 #include "UC2PropertyHelpers.h"
 
-UC2Laser::UC2Laser(int index) :
+UC2Laser::UC2Laser(int index, const char* name) :
    initialized_(false),
    hub_(nullptr),
    open_(false),
    power_(0),
    max_(UC2Defaults::maxLaserPower),
-   index_(index)
+   index_(index),
+   name_(name ? name : "")
 {
    const int ids[] = { UC2Defaults::laserId_1, UC2Defaults::laserId_2, UC2Defaults::laserId_3, UC2Defaults::laserId_4 };
    laserId_ = (index >= 1 && index <= 4) ? ids[index - 1] : 0;
@@ -31,7 +32,10 @@ UC2Laser::~UC2Laser()
 void UC2Laser::GetName(char* name) const
 {
    const char* names[] = { g_LaserName1, g_LaserName2, g_LaserName3, g_LaserName4 };
-   CDeviceUtils::CopyLimitedString(name, (index_ >= 1 && index_ <= 4) ? names[index_ - 1] : g_LaserName1);
+   if (!name_.empty())
+      CDeviceUtils::CopyLimitedString(name, name_.c_str());
+   else
+      CDeviceUtils::CopyLimitedString(name, (index_ >= 1 && index_ <= 4) ? names[index_ - 1] : g_LaserName1);
 }
 
 int UC2Laser::Forward(int ret)

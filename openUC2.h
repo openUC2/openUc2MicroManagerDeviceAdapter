@@ -22,6 +22,9 @@ static const char* g_LaserName4 = "openUC2-Laser4";
 static const char* g_LEDMatrixName = "openUC2-LEDMatrix";
 static const char* g_AxisStageName = "openUC2-Stage";
 static const char* g_ObjectiveSliderName = "openUC2-ObjectiveSlider";
+// name of the single shutter in the first version of this adapter (2025, firmware LASERid 1);
+// kept so that old configuration files still load
+static const char* g_LegacyShutterName = "openUC2-LED-Laser";
 
 // Example error code
 enum {

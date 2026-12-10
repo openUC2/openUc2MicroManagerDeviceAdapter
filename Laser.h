@@ -21,7 +21,8 @@ class UC2Hub;
 class UC2Laser : public CShutterBase<UC2Laser>
 {
 public:
-   UC2Laser(int index);   // index 1..4 (device openUC2-LaserN)
+   /// index 1..4 (device openUC2-LaserN); name overrides the device name (old device names)
+   UC2Laser(int index, const char* name = nullptr);
    ~UC2Laser();
 
    // MMDevice API
@@ -45,6 +46,7 @@ private:
    int      power_;    // firmware value 0..max_
    int      max_;
    int      index_;
+   std::string name_;
    int      laserId_;
 
    int Apply();

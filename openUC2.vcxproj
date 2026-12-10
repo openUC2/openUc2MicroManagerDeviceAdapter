@@ -4,7 +4,7 @@
     openUC2 Micro-Manager device adapter.
 
     The project expects a checkout of micro-manager/mmCoreAndDevices. By default it
-    assumes this folder sits at mmCoreAndDevices\DeviceAdapters\openUC2 (the upstream
+    assumes this folder sits at mmCoreAndDevices\DeviceAdapters\OpenUC2 (the upstream
     layout). To build it from anywhere else, pass the path explicitly:
 
       msbuild openUC2.vcxproj /p:Configuration=Release /p:Platform=x64 ^
